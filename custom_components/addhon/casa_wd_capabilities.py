@@ -18,6 +18,7 @@ from .client.engine.parameter.fixed import HonParameterFixed
 from .const import APPLIANCE_WD, PROGRAM_PENDING_STORE
 
 MODEL = "HWD100BD1499U1NI"
+PROJECTION_VERSION = "0.2.1"
 
 # Exact audited catalogue allowlists; no custom names or favourite IDs.
 AUDITED_CATEGORIES = frozenset((
@@ -250,6 +251,14 @@ _SEMANTIC_CODES = {
     "dryLevel": frozenset({"h1", "h2", "h3"}),
     "programType": frozenset({"D", "W", "WD", "W+D", "W+D+S", "W+S", "S"}),
 }
+# The model manual documents the H1/H2/H3 labels. Recognise only the exact
+# upper-case variants in the i-Refresh category; their presence, spelling and
+# admissibility must still come from the raw schema. Never case-fold the wire
+# values or interpret a timer programme's arbitrary tokens as i-Refresh.
+_REFRESH_LEVEL_LABEL_CODES = {
+    "h1": "h1", "h2": "h2", "h3": "h3",
+    "H1": "h1", "H2": "h2", "H3": "h3",
+}
 _NUMERIC = re.compile(r"[+-]?[0-9]{1,7}(?:\.[0-9]{1,6})?\Z")
 _MAX_NUMBER = Decimal("1000000")
 _MAX_ENUM = 128
@@ -327,12 +336,17 @@ def _decimal_json(value):
     return int(value) if value == value.to_integral_value() else float(value)
 
 
-def _token(field, value):
+def _token(field, value, *, category=None):
     """Raw enum/fixed token: audited bounded numerics or explicit codes only."""
     if field in _WITHHELD_DOMAINS or type(value) not in (str, int, float):
         return None
+    if type(value) is str and len(value) > 16:
+        return None
     if isinstance(value, str) and value in _SEMANTIC_CODES.get(field, ()):
         return value
+    if category == "hqd_i_refresh" and field == "dryLevel" and type(value) is str:
+        if value in _REFRESH_LEVEL_LABEL_CODES:
+            return value
     return str(value) if _numeric(value) is not None else None
 
 
@@ -375,35 +389,72 @@ def _role(field):
     return "internal_read_only"
 
 
-def _enum_values(field, value):
-    # Installed engine uses pipe-separated strings; never normalize/append
-    # or materialize a range to infer values.
-    if type(value) is not str or len(value) > _MAX_ENUM_TEXT:
+def _enum_format(value):
+    # Only emit labels for these exact, boundedly inspected container shapes.
+    return {str: "pipe", list: "list", tuple: "tuple"}.get(type(value), "unsupported")
+
+
+def _enum_values(field, value, *, category=None):
+    """Read a declared scalar enum, preserving raw order and token spelling.
+
+    The installed engine's schema reads lists as well as (rare) pipe strings
+    (commands.py:_energy_label, HonParameter.schema_node). A tuple is accepted
+    as a local sequence representation. Do not iterate arbitrary containers,
+    append a missing default, split a token inside a native list or infer a
+    range. Preserve the existing diagnostic string-token contract; callers can
+    use the associated scalar type metadata to distinguish raw number/string.
+    """
+    if type(value) is str:
+        if len(value) > _MAX_ENUM_TEXT:
+            return None
+        pieces = value.split("|")
+    elif type(value) in (list, tuple):
+        pieces = value
+    else:
         return None
-    pieces = value.split("|")
     if len(pieces) > _MAX_ENUM or not pieces:
         return None
-    cleaned = [_token(field, v) for v in pieces]
-    if any(v is None for v in cleaned) or len(set(cleaned)) != len(cleaned):
+    cleaned = [_token(field, v, category=category) for v in pieces]
+    # Match the old total text bound for arrays as well, including delimiters.
+    # Reject the entire enum on any invalid/private value; no partial choices.
+    if any(v is None for v in cleaned) or sum(map(len, cleaned)) + len(cleaned) - 1 > _MAX_ENUM_TEXT:
+        return None
+    # The engine uses string tokens, and its enum setter may compare on
+    # normalized casing (rules.py:_apply_enum). Do not advertise potentially
+    # ambiguous duplicates (1 and '1', h1 and H1) as distinct choices.
+    identities = [
+        _REFRESH_LEVEL_LABEL_CODES.get(v, v) if category == "hqd_i_refresh"
+        and field == "dryLevel" else v for v in cleaned
+    ]
+    if len(set(identities)) != len(identities):
         return None
     return cleaned
 
 
-def _domain(field, node, typology):
+def _domain(field, node, typology, *, category=None):
     result = {"typology": typology, "domain_complete": False}
     if field in _WITHHELD_DOMAINS:
         return {**result, "withheld": True}
     if typology == "fixed":
-        value = _token(field, node.get("fixedValue"))
+        value = _token(field, node.get("fixedValue"), category=category)
         result["fixed_value"] = value
         result["domain_complete"] = value is not None and node.get("defaultValue") in (None, "")
     elif typology == "enum":
-        values = _enum_values(field, node.get("enumValues"))
+        raw_values = node.get("enumValues")
+        result["enum_format"] = _enum_format(raw_values)
+        values = _enum_values(field, raw_values, category=category)
         default = node.get("defaultValue")
-        safe_default = _token(field, default)
+        safe_default = _token(field, default, category=category)
         result["default"] = safe_default
+        if safe_default is not None:
+            result["default_value_type"] = type(default).__name__
         if values is not None:
             result["enum"] = values
+            if type(raw_values) in (list, tuple):
+                # All entries passed the exact scalar type allowlist in _token.
+                result["enum_value_types"] = [type(v).__name__ for v in raw_values]
+            if category == "hqd_i_refresh" and field == "dryLevel":
+                result["enum_label_codes"] = [_REFRESH_LEVEL_LABEL_CODES.get(v) for v in values]
             # Engine may append missing default; flag instead of inventing choices.
             result["domain_complete"] = (
                 (default in (None, "") or safe_default in values)
@@ -428,7 +479,7 @@ def _domain(field, node, typology):
     return result
 
 
-def _parameter(field, param):
+def _parameter(field, param, *, category=None):
     # Raw schema_node, NOT mutable values/min/max or fallback zero.
     bad = {"role": _role(field), "typology": "unknown", "settable": None,
            "domain_complete": False, "group": None}
@@ -440,7 +491,7 @@ def _parameter(field, param):
         or not isinstance(node, Mapping) or node.get("typology") != typology
     ):
         return bad
-    row = _domain(field, node, typology)
+    row = _domain(field, node, typology, category=category)
     row.update(role=_role(field), group=group, settable=typology in ("range", "enum"))
     return row
 
@@ -483,7 +534,8 @@ def _rule_sources(category):
 
 class _RuleProjector:
     """Bounded raw branch parser mirroring HonRuleSet structure, never execute."""
-    def __init__(self):
+    def __init__(self, category=None):
+        self.category = category
         self.complete = True
         self.targets = set()
         self.triggers = set()
@@ -523,9 +575,16 @@ class _RuleProjector:
             if typology not in ("fixed", "enum", "range"):
                 self.complete = False
                 return
-            effect = _domain(target, raw, typology)
+            effect = _domain(target, raw, typology, category=self.category)
+            # Unlike a catalogue descriptor, the installed rule engine applies
+            # enum actions via enum_values.split('|') (rules.py:_apply_enum).
+            # The raw choices may be readable, but a sequence rule is NOT a
+            # complete/executable effective domain in this driver revision.
+            if typology == "enum" and type(raw.get("enumValues")) in (list, tuple):
+                effect["engine_shape_supported"] = False
+                effect["domain_complete"] = False
         else:
-            effect = _domain(target, {"fixedValue": raw}, "fixed")
+            effect = _domain(target, {"fixedValue": raw}, "fixed", category=self.category)
         if not effect["domain_complete"]:
             self.complete = False
         row = {"target": target, "conditions": conditions, "effect": effect}
@@ -561,7 +620,7 @@ class _RuleProjector:
                 for token in choices:
                     if not self._visit(depth):
                         return
-                    value = _token(field, token)
+                    value = _token(field, token, category=self.category)
                     if value is None:
                         self.complete = False
                     branch = [*conditions, {"field": field, "value": value}]
@@ -611,8 +670,8 @@ class _RuleProjector:
         }
 
 
-def _project_rules(category):
-    parser = _RuleProjector()
+def _project_rules(category, code=None):
+    parser = _RuleProjector(code)
     sources, complete = _rule_sources(category)
     parser.complete = complete
     first = None
@@ -620,7 +679,7 @@ def _project_rules(category):
         # Distinct representations of programRules must agree. Parsing each
         # separately permits equality checks ONLY on sanitized branches and
         # metadata, never equality/serialization of an arbitrary raw object.
-        one = _RuleProjector()
+        one = _RuleProjector(code)
         one.read(source)
         signature = (one.targets, one.triggers, set(one.branches))
         if first is None:
@@ -649,7 +708,10 @@ def project_category(data, code):
         if category is None:
             return None
         params = category.parameters
-        result = {field: _parameter(field, params[field]) for field in sorted(AUDITED_FIELDS) if field in params}
+        result = {
+            field: _parameter(field, params[field], category=code)
+            for field in sorted(AUDITED_FIELDS) if field in params
+        }
         ancillary = getattr(category, "ancillary_group", None)
         if isinstance(ancillary, Mapping) and len(ancillary) <= _MAX_SCHEMA_NODES:
             for field in AUDITED_FIELDS:
@@ -661,7 +723,9 @@ def project_category(data, code):
                         if (
                             row["group"] != "ancillaryParameters" or not isinstance(node, Mapping)
                             or node.get("typology") != row["typology"]
-                            or any(row.get(k) != v for k, v in _domain(field, node, row["typology"]).items())
+                            or any(row.get(k) != v for k, v in _domain(
+                                field, node, row["typology"], category=code
+                            ).items())
                         ):
                             row["domain_complete"] = False
                 elif isinstance(node, Mapping):
@@ -678,7 +742,7 @@ def project_category(data, code):
             "platform": "HQD" if type(platform) is str and platform.upper() == "HQD" else None,
             "remote_visible": _metadata_flag(category, "remoteVisible"),
             "remote_actionable": _metadata_flag(category, "remoteActionable"),
-            "parameters": result, "rules": _project_rules(category),
+            "parameters": result, "rules": _project_rules(category, code),
         }
     except Exception:  # noqa: BLE001
         return None
@@ -745,6 +809,7 @@ def export_program_capabilities(data):
         _, categories = _catalog(data)
         result = {
             "source": "hOn catalogo in cache (sola lettura)",
+            "projection_version": PROJECTION_VERSION,
             "audited_count": len(AUDITED_CATEGORIES),
             "present_count": sum(code in categories for code in AUDITED_CATEGORIES),
             "exported_count": 0, "omitted_count": 0,
@@ -774,6 +839,7 @@ def _bounded_attributes(data, coordinator, appliance_id):
     detail, source = _selected_projection(data, coordinator, appliance_id)
     attributes = {
         "source": "hOn catalogo in cache (sola lettura; non stato fisico)",
+        "projection_version": PROJECTION_VERSION,
         "scope": "Modello e categorie auditati; nessuna autorizzazione di scrittura",
         "catalog_count": len(summary),
         "catalog_columns": ["remote_visible", "remote_actionable", "settable_count", "core_settable_fields"],
