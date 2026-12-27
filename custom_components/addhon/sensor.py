@@ -47,6 +47,9 @@ from .base_entity import (
     HonBaseEntity,
     coordinator_data_map,
 )
+from .casa_wd_diagnostics import create_casa_wd_sensors
+from .casa_wd_warnings import create_casa_wd_warning_sensors
+from .casa_wd_capabilities import create_casa_wd_capability_sensors
 from .client.engine.hqd_duration import delay_counts_to_end, started_programme_duration
 from .const import (
     APPLIANCE_AC,
@@ -1896,6 +1899,13 @@ async def async_setup_entry(
                         )
                     )
                     created.append(key)
+        # Casa read-only diagnostics: exact-model gate in the isolated module.
+        # These entities read only the existing coordinator snapshot.
+        casa_wd_sensors = create_casa_wd_sensors(coordinator, appliance_id, data)
+        casa_wd_sensors.extend(create_casa_wd_warning_sensors(coordinator, appliance_id, data))
+        casa_wd_sensors.extend(create_casa_wd_capability_sensors(coordinator, appliance_id, data))
+        entities.extend(casa_wd_sensors)
+        created.extend(sensor.casa_key for sensor in casa_wd_sensors)
         _LOGGER.debug(
             "Sensor debug: '%s' (type=%s, id=%s) -> %d/%d sensors %s",
             data.get("name", "Haier"),

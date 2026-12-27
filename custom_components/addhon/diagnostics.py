@@ -4754,6 +4754,26 @@ def _drop_withheld_ac_switches(mapped, app_type, appliance):
     )
 
 
+def _casa_wd_program_capabilities(data: Mapping) -> dict | None:
+    """Optional exact-model export from the in-memory catalogue only.
+
+    The native diagnostic entity has a smaller, Recorder-safe summary. The
+    on-demand diagnostics file can also include the bounded detailed projection.
+    No extra cloud reads or mutations; preserve native diagnostic output if the
+    extension cannot inspect this runtime.
+    """
+    if data.get("type") != "WD" or data.get("model") != "HWD100BD1499U1NI":
+        return None
+    try:
+        from .casa_wd_capabilities import export_program_capabilities
+
+        result = export_program_capabilities(data)
+        return result if isinstance(result, dict) else None
+    except Exception:  # noqa: BLE001 - never break ordinary addhOn diagnostics
+        # Do not log exceptions from catalogue objects (could expose raw data).
+        return {"status": "projection_unavailable"}
+
+
 def _appliance_block(
     appliance_id: str,
     data: Mapping,
@@ -5047,6 +5067,11 @@ def _appliance_block(
             else {}
         ),
     }
+    # Casa adds only sanitised catalogue metadata, further passed through the
+    # standard redaction below; no alteration to upstream diagnostic reads.
+    casa_projection = _casa_wd_program_capabilities(data)
+    if casa_projection is not None:
+        block["casa_wd_program_capabilities"] = casa_projection
     # Favourites LAST, over the finished and already redacted block: their names are
     # free text the user typed, and they surface in more places than any one section
     # can see (see `_mask_favourites`).

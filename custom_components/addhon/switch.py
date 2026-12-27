@@ -41,6 +41,14 @@ from .air_purifier import (
     reports_attribute,
 )
 from .command_dispatch import CommandPatch, async_dispatch_patch
+from .casa_wd_autodose import (
+    _binary as casa_wd_binary,
+    _casa_wd_autodose_binary_param,
+    pending_autodose_proof_valid as casa_wd_pending_proof_valid,
+    pending_choice_allowed as casa_wd_choice_allowed,
+    record_autodose_stage as casa_wd_record_stage,
+    supports_autodose as casa_wd_supports_autodose,
+)
 from .const import (
     APPLIANCE_AC,
     APPLIANCE_AP,
@@ -486,6 +494,20 @@ _PROGRAM_OPTION_SWITCHES: tuple[HonProgramOptionSwitchDescription, ...] = (
 )
 
 
+# Experimental Casa-only configuration choices; disabled by default, using the
+# same native pending-options store as the other program switches.
+_CASA_WD_AUTODOSE_SWITCHES = (
+    HonProgramOptionSwitchDescription(
+        key="casa_wd_autodose_detergent", param="autoDetergentStatus",
+        types=(APPLIANCE_WD,), icon="mdi:bottle-tonic", enabled_default=False,
+    ),
+    HonProgramOptionSwitchDescription(
+        key="casa_wd_autodose_softener", param="autoSoftenerStatus",
+        types=(APPLIANCE_WD,), icon="mdi:flower", enabled_default=False,
+    ),
+)
+
+
 def _command_names(appliance) -> list[str]:
     commands = getattr(appliance, "commands", None)
     return sorted(commands.keys()) if isinstance(commands, dict) else []
@@ -552,6 +574,10 @@ def _appliance_switches(
                 continue
             found.append(HonProgramOptionSwitch(coordinator, appliance_id, desc, client))
             created_opts.append(desc.key)
+        for desc in _CASA_WD_AUTODOSE_SWITCHES:
+            if casa_wd_supports_autodose(data, desc.param):
+                found.append(HonCasaWdAutoDoseSwitch(coordinator, appliance_id, desc, client))
+                created_opts.append(desc.key)
         if created_opts:
             _LOGGER.info(
                 "Added %d program-option switches: id=%s",
@@ -1672,6 +1698,82 @@ class HonProgramOptionSwitch(HonProgramOptionEntity, SwitchEntity):
     async def async_turn_off(self, **kwargs) -> None:
         self._refresh_tokens()
         self._buffer(self._off)
+
+
+class HonCasaWdAutoDoseSwitch(HonProgramOptionSwitch):
+    """Casa-only staged autodose choice; not a current physical dosing switch.
+
+    The generic option resolver intentionally falls back to a merged catalogue and
+    allows choices while remote is off. Do not change that established behavior:
+    these two experimental choices use the selected category and stricter checks.
+    """
+
+    def __init__(self, coordinator, appliance_id: str, description, client=None) -> None:
+        super().__init__(coordinator, appliance_id, description, client)
+        # Casa-only names, independent of upstream translation files.
+        self._attr_translation_key = None
+        self._attr_name = (
+            "Autodosaggio detersivo (prossimo avvio, sperimentale)"
+            if self._param == "autoDetergentStatus"
+            else "Autodosaggio ammorbidente (prossimo avvio, sperimentale)"
+        )
+
+    def _selected_option_param(self, drop=()):
+        # No fallback to a fixed, absent, last-started or wider merged option.
+        try:
+            return _casa_wd_autodose_binary_param(self._selected_category(), self._param)
+        except Exception:  # noqa: BLE001 - a malformed/changing category is unavailable
+            return None
+
+    def _refresh_tokens(self) -> None:
+        # This subclass supports exactly 0/1; never infer another token.
+        self._off, self._on = "0", "1"
+
+    @property
+    def available(self) -> bool:
+        return super().available and casa_wd_choice_allowed(
+            self._appliance_data, self.coordinator, self._selected_program_code(), self._param
+        )
+
+    @property
+    def is_on(self) -> bool | None:
+        if not self.available:
+            self._record_source("none", None)
+            return None
+        pending = self._pending().get(self._param)
+        if pending is not None:
+            # Do not present an expired/injected option as a confirmed choice.
+            # Availability still permits the user to stage a fresh value.
+            value = pending if casa_wd_pending_proof_valid(
+                self._appliance_data, self.coordinator,
+                self._selected_program_code(), self._param, pending,
+            ) else None
+            self._record_source("pending" if value is not None else "none", value)
+            return (value == "1") if value is not None else None
+        param = self._selected_option_param()
+        code = casa_wd_binary(getattr(param, "schema_value", None))
+        self._record_source("prescribed" if code is not None else "none", code)
+        return (code == "1") if code is not None else None
+
+    def _stage(self, value: str) -> None:
+        if type(value) is not str or value not in ("0", "1") or not self.available:
+            raise HomeAssistantError(
+                "Casa: autodosaggio non disponibile per questo programma o stato. "
+                "Verificare remoto e sicurezza, selezionare un programma compatibile."
+            )
+        # Wrap only the native local buffer. Record category/schema proof after
+        # staging succeeds, so a stale or externally inserted option cannot
+        # authorize a future Start. No device command is sent here.
+        casa_wd_record_stage(
+            self._appliance_data, self.coordinator,
+            self._selected_program_code(), self._param, value, buffer=self._buffer,
+        )
+
+    async def async_turn_on(self, **kwargs) -> None:
+        self._stage("1")
+
+    async def async_turn_off(self, **kwargs) -> None:
+        self._stage("0")
 
 
 class HonDebugSwitch(HonAccountEntity, SwitchEntity):

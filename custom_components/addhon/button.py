@@ -46,6 +46,7 @@ from .hpwh import (
 from .logging_utils import reset_integration_log_level, silence_mqtt_noise
 from .param_rollback import restore_params, snapshot_params
 from .program_labels import for_coordinator
+from .casa_wd_autodose import refuse_unless_autodose_choices_valid
 from .program_options import (
     apply_pending_options,
     async_send_program,
@@ -241,6 +242,11 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
             if self._command_name == "startProgram"
             else {}
         )
+        # Casa: ONLY the new staged autodose fields carry a stricter admission gate.
+        # All other native start options and stop behavior are unchanged.
+        refuse_unless_autodose_choices_valid(
+            self._appliance_data, self.coordinator, pending_program, pending_options
+        )
         # Issue #106: on a dishwasher where the app makes the half load a basket choice,
         # `halfLoad` is derived from `diverterLevel` right before sending, as the app's
         # basket drawer writes it. Decided here, on the event loop, like the buffers above.
@@ -399,6 +405,12 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                         if washer_start
                         else pending_options
                     )
+                    # Casa: the native program swap/rebuild is done. Validate exact
+                    # category and safety before applying any new autodose buffer.
+                    refuse_unless_autodose_choices_valid(
+                        self._appliance_data, self.coordinator, pending_program, pending_options,
+                        selected_command=command,
+                    )
                     applied: list[str] = []
                     # The range minimums a "0" drying value lowered, given back below.
                     lowered: dict[str, float] = {}
@@ -450,6 +462,13 @@ class HonProgramCommandButton(HonBaseEntity, ButtonEntity):
                     # choice the engine keeps. Passed only then, like the label above.
                     if "dryTime" in applied:
                         send_kwargs["chosen_options"] = frozenset(applied)
+                    # Casa: confirm the final staged values survived every rule and
+                    # mapped option setter, and remote/idle/safety is still proven.
+                    # A refusal raises into the existing rollback, before any send.
+                    refuse_unless_autodose_choices_valid(
+                        self._appliance_data, self.coordinator, pending_program, pending_options,
+                        selected_command=command, require_applied=True, applied=applied,
+                    )
                     await command.send(**send_kwargs)
                     # Sent: the "0" stays in the category (what was started), the range
                     # gets its minimum back -- the drying-time select enumerates from it,
