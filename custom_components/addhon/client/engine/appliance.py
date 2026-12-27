@@ -205,6 +205,75 @@ def _statistics_shaped(answer: Mapping[str, Any]) -> bool:
             continue
         return True
     return False
+
+# Casa WD v0.2.2: record cloud receipt provenance only for explicitly exposed
+# WD statistics. No endpoint, cadence or upstream cache decision changes.
+_CASA_WD_STATISTICS_MODEL = "HWD100BD1499U1NI"
+_CASA_WD_MAINTENANCE_FIELDS = frozenset({"filterCleaning", "drumCleaning", "drawerCleaning"})
+_CASA_WD_STATISTICS_FIELDS = frozenset(STATISTICS_KEYS) | _CASA_WD_MAINTENANCE_FIELDS | {
+    "lastCheckup", "resultCode",
+}
+
+
+def _casa_wd_number(value: Any) -> Optional[float]:
+    """The bounded finite numeric values consumed by the statistics sensors."""
+    if type(value) not in (int, float, str):
+        return None
+    if isinstance(value, str) and (
+        len(value) > 32 or not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", value)
+    ):
+        return None
+    try:
+        number = float(value)
+        return number if math.isfinite(number) and 0 <= number <= 2**53 - 1 else None
+    except (ValueError, TypeError, OverflowError):
+        return None
+
+
+def _casa_wd_valid_statistic(key: str, value: Any) -> bool:
+    """Conservative receipt shape check; does not decide the upstream cache."""
+    if key == "programsCounter":
+        return _casa_wd_number(value) is not None
+    if key == "mostUsedPrograms":
+        return isinstance(value, list) and (not value or any(
+            isinstance(row, dict)
+            and isinstance(row.get("programName"), str)
+            and re.fullmatch(r"(?:HQD_|IOT_|PROGRAMS\.)[A-Z0-9_.]{1,120}", row["programName"])
+            and _casa_wd_number(row.get("count")) is not None
+            for row in value[:30]
+        ))
+    if key == "loadingPercentage":
+        return isinstance(value, list) and (not value or any(
+            isinstance(row, dict)
+            and _casa_wd_number(row.get("current")) is not None
+            and _casa_wd_number(row.get("max")) is not None
+            for row in value[:100]
+        ))
+    if key == "temperatureUsage":
+        if not isinstance(value, dict) or not isinstance(value.get("tempUsageStatistics"), dict):
+            return False
+        return any(
+            number is not None and number <= 100
+            for number in (_casa_wd_number(value["tempUsageStatistics"].get(k))
+                           for k in ("temp0to30", "temp40", "temp60to90"))
+        )
+    if key in _CASA_WD_MAINTENANCE_FIELDS:
+        return isinstance(value, dict) and _casa_wd_number(value.get("count")) is not None
+    if key == "lastCheckup":
+        if not isinstance(value, str) or len(value) > 40:
+            return False
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00")).utcoffset() is not None
+        except (ValueError, TypeError, OverflowError):
+            return False
+    if key == "resultCode":
+        return _casa_wd_number(value) == 0
+    return False
+
+def _casa_wd_retained_receipts(receipts: Mapping[str, Any]) -> dict[str, Any]:
+    """The original receipt time is preserved when a cached value is returned."""
+    return {key: (value, {**row, "retained": True}) for key, (value, row) in receipts.items()}
+
 # A push that moves `machMode` into a cycle from outside one, or out of one into the end 7
 # or selection 1, asks for a read of the context (issue #130, decision C1): the activity
 # that names the cycle comes only with it. The cycle is `cycle_modes`' set, the one the
@@ -334,6 +403,11 @@ class HonAppliance:
         # answer from an earlier read never replaces a later one's.
         self._maintenance_reads = 0
         self._maintenance_applied = 0
+        # Private evidence pairs refer to values already held by the native engine.
+        # Only the small metadata projection is exported, never the paired values.
+        self._casa_wd_v2_receipts: dict[str, Any] = {}
+        self._casa_wd_maintenance_receipts: dict[str, Any] = {}
+        self._casa_wd_receipt_snapshot: tuple[Any, dict[str, Any]] = (None, {})
         self._attributes: dict[str, Any] = {}
         self._zone = zone
         self._additional_data: dict[str, Any] = {}
@@ -534,6 +608,79 @@ class HonAppliance:
     @property
     def statistics(self) -> dict[str, Any]:
         return self._statistics
+
+    def _casa_wd_statistics_supported(self) -> bool:
+        try:
+            return (
+                self.appliance_type == "WD"
+                and self.model_name == _CASA_WD_STATISTICS_MODEL
+            )
+        except Exception:  # noqa: BLE001 - optional metadata must not cost a poll
+            return False
+
+    def _casa_wd_accepted_receipts(
+        self, answer: Any, source: str
+    ) -> dict[str, Any]:
+        """Stamp only recognized, accepted fields from a cloud response."""
+        try:
+            if not isinstance(answer, Mapping) or not answer:
+                return {}
+            # The older endpoint historically returns raw replies, including errors.
+            # Do not claim provenance for a reply with an error or non-statistics shape.
+            if _maintenance_error(answer) is not None:
+                return {}
+            if source != "maintenance" and not _statistics_shaped(answer):
+                return {}
+            connected = self._attributes.get("available")
+            event = self._attributes.get("lastConnEvent")
+            # A default connection flag alone is not evidence. The latest known REST
+            # event or a realtime liveness mark can support the engine's bool.
+            known = (
+                isinstance(event, dict)
+                and event.get("category") in ("CONNECTED", "DISCONNECTED")
+            ) or (
+                self._last_realtime_local is not None
+                and monotonic() - self._last_realtime_local < self._REALTIME_LIVENESS_TTL
+            )
+            connected = connected if known and type(connected) is bool else None
+            row = {
+                "received_at": datetime.now(timezone.utc).isoformat(),
+                "source": source,
+                "device_connected": connected,
+                "retained": False,
+            }
+            return {
+                key: (value, row)
+                for key, value in answer.items()
+                if key in _CASA_WD_STATISTICS_FIELDS and _casa_wd_valid_statistic(key, value)
+            }
+        except Exception:  # noqa: BLE001 - optional metadata must not cost a poll
+            return {}
+
+
+    def casa_wd_statistics_receipts(
+        self, statistics: Mapping[str, Any], source_statistics: Any
+    ) -> dict[str, Any]:
+        """Cloud-receipt projection for the current coordinator snapshot only.
+
+        MQTT snapshots can run on a different thread while the HTTP poll merges
+        statistics. Never attach receipt metadata to a snapshot for a different
+        value or generation. No call is made to hOn.
+        """
+        target, evidence = self._casa_wd_receipt_snapshot
+        if (
+            target is not source_statistics
+            or target is not self._statistics
+            or not isinstance(statistics, Mapping)
+        ):
+            return {}
+        result = {
+            key: dict(row)
+            for key, (value, row) in evidence.items()
+            if key in statistics and key in target
+            and statistics[key] is value and target[key] is value
+        }
+        return result if target is self._statistics else {}
 
     def adopt_pushed_parameter(self, name: str, data: Mapping[str, Any]) -> HonAttribute:
         """Hold a parameter a push named before any read seeded it (issue #138).
@@ -1464,15 +1611,49 @@ class HonAppliance:
         # turn like one that answers, so the interval also bounds a failing endpoint.
         self._statistics_asked_at = monotonic()
         self._statistics_wanted = False
-        self._statistics = await self._read_statistics()
-        # The statistics half as it came, before the merge writes into it.
-        statistics = dict(self._statistics) if isinstance(self._statistics, dict) else {}
-        maintenance = await self._read_maintenance()
-        self._statistics |= maintenance
+        if self._casa_wd_statistics_supported():
+            receipts: dict[str, Any] = {}
+            previous = self._casa_wd_receipt_snapshot
+            try:
+                self._statistics = await self._read_statistics(receipts)
+            except Exception:
+                # The native caller still sees this exception. If the preceding
+                # statistics generation is untouched, indicate that its statistics
+                # half was retained; maintenance was not attempted. A concurrent
+                # successful refresh is never relabeled by this failing older read.
+                if previous is self._casa_wd_receipt_snapshot and previous[0] is self._statistics:
+                    retained = {
+                        key: (value, {**row, "retained": True})
+                        if row["source"] != "maintenance" else (value, row)
+                        for key, (value, row) in previous[1].items()
+                    }
+                    self._casa_wd_receipt_snapshot = (self._statistics, retained)
+                raise
+            self._casa_wd_receipt_snapshot = (self._statistics, receipts)
+            statistics = dict(self._statistics) if isinstance(self._statistics, dict) else {}
+            maintenance_receipts: dict[str, Any] = {}
+            maintenance = await self._read_maintenance(maintenance_receipts)
+            # Other poll reads can overlap. Use the actual currently held statistics
+            # half (not an earlier read's evidence); maintenance overwrites every
+            # returned key, even if its own receipt is unknown.
+            target, current = self._casa_wd_receipt_snapshot
+            evidence = {
+                key: value for key, value in current.items() if key not in maintenance
+            } if target is self._statistics else {}
+            evidence.update(maintenance_receipts)
+            self._statistics |= maintenance
+            self._casa_wd_receipt_snapshot = (self._statistics, evidence)
+        else:
+            self._statistics = await self._read_statistics()
+            statistics = dict(self._statistics) if isinstance(self._statistics, dict) else {}
+            maintenance = await self._read_maintenance()
+            self._statistics |= maintenance
         if self._cycle_log is not None:
             self._log_statistics(self._cycle_log, statistics, maintenance)
 
-    async def _read_maintenance(self) -> dict[str, Any]:
+    async def _read_maintenance(
+        self, receipts: Optional[dict[str, Any]] = None
+    ) -> dict[str, Any]:
         """The `/maintenance-cycle` payload to merge over the statistics.
 
         An answer that is an error body (`_maintenance_error`: seen at alternate polls
@@ -1498,6 +1679,8 @@ class HonAppliance:
         if not isinstance(answer, Mapping):
             return answer
         if not answer:
+            if receipts is not None:
+                receipts.update(_casa_wd_retained_receipts(self._casa_wd_maintenance_receipts))
             return dict(self._maintenance_kept)
         rejected = _maintenance_error(answer)
         if rejected is None:
@@ -1505,6 +1688,15 @@ class HonAppliance:
                 self._maintenance_applied = read
                 self._maintenance_kept = {**self._maintenance_kept, **answer}
                 self._maintenance_rejected = None
+                if receipts is not None:
+                    kept = _casa_wd_retained_receipts(self._casa_wd_maintenance_receipts)
+                    # A returned yet malformed replacement loses its old provenance.
+                    kept = {key: value for key, value in kept.items() if key not in answer}
+                    kept.update(self._casa_wd_accepted_receipts(answer, "maintenance"))
+                    self._casa_wd_maintenance_receipts = kept
+                    receipts.update(kept)
+            elif receipts is not None:
+                receipts.update(_casa_wd_retained_receipts(self._casa_wd_maintenance_receipts))
             return dict(self._maintenance_kept)
         _LOGGER.debug(
             "Maintenance answered an error body for %s (%s): kept the last",
@@ -1513,6 +1705,8 @@ class HonAppliance:
         )
         self._maintenance_rejected = rejected
         self._log_rejected(rejected)
+        if receipts is not None:
+            receipts.update(_casa_wd_retained_receipts(self._casa_wd_maintenance_receipts))
         return dict(self._maintenance_kept)
 
     def _log_rejected(self, reason: str) -> None:
@@ -1550,7 +1744,9 @@ class HonAppliance:
         except Exception:  # noqa: BLE001 - the log must never cost the poll
             _LOGGER.debug("Cycle log failed", exc_info=True)
 
-    async def _read_statistics(self) -> dict[str, Any]:
+    async def _read_statistics(
+        self, receipts: Optional[dict[str, Any]] = None
+    ) -> dict[str, Any]:
         """The statistics payload: v2 first on `STATISTICS_V2_TYPES`, v1 otherwise.
 
         v2 is taken when it answers a map carrying at least one of the keys the app
@@ -1589,6 +1785,8 @@ class HonAppliance:
                             "version": "v2", "fallback": None, "rejected": rejected,
                         }
                         self._log_rejected(rejected)
+                        if receipts is not None:
+                            receipts.update(_casa_wd_retained_receipts(self._casa_wd_v2_receipts))
                         return dict(self._statistics_kept)
                     if _statistics_shaped(answer):
                         if self._statistics_stale(answer):
@@ -1601,10 +1799,17 @@ class HonAppliance:
                                 "version": "v2", "fallback": None, "rejected": "stale",
                             }
                             self._log_rejected("stale")
+                            if receipts is not None:
+                                receipts.update(_casa_wd_retained_receipts(self._casa_wd_v2_receipts))
                             return dict(self._statistics_kept)
                         self._statistics_source = {"version": "v2", "fallback": None}
                         self._statistics_kept = dict(answer)
                         self._statistics_stale_run = 0
+                        if receipts is not None:
+                            self._casa_wd_v2_receipts = self._casa_wd_accepted_receipts(
+                                answer, "statistics_v2"
+                            )
+                            receipts.update(self._casa_wd_v2_receipts)
                         return answer
                     fallback = "shape"
                 else:
@@ -1616,10 +1821,16 @@ class HonAppliance:
                 fallback,
             )
             self._statistics_source = {"version": "v1", "fallback": fallback}
-            return await self.api.load_statistics(self)
+            answer = await self.api.load_statistics(self)
+            if receipts is not None:
+                receipts.update(self._casa_wd_accepted_receipts(answer, "statistics_v1"))
+            return answer
         if self._statistics_source is None or self._statistics_source.get("version") != "v1":
             self._statistics_source = {"version": "v1", "fallback": None}
-        return await self.api.load_statistics(self)
+        answer = await self.api.load_statistics(self)
+        if receipts is not None:
+            receipts.update(self._casa_wd_accepted_receipts(answer, "statistics_v1"))
+        return answer
 
     def _statistics_stale(self, answer: Mapping[str, Any]) -> bool:
         """Whether a v2 answer is an older version of the statistics held: both carry a

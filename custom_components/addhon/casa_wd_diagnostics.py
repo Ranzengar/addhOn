@@ -12,7 +12,7 @@ version's client/engine/attributes.py. Fail closed if its contract changes.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import datetime, timezone
 import math
 import re
 
@@ -259,7 +259,9 @@ def _programme_rows(statistics):
         if not isinstance(name, str) or not _PROGRAM_NAME.fullmatch(name) or count is None:
             continue
         result.append({"programName": name, "count": count})
-    return result
+    # Empty samples are valid zeroes, but a malformed non-empty sample is
+    # not evidence that no programmes were used.
+    return result if result or not payload else None
 
 
 def _load_counts(statistics):
@@ -274,7 +276,7 @@ def _load_counts(statistics):
             continue
         valid += 1
         positive_max += 1 if maximum > 0 else 0
-    return valid, positive_max
+    return (valid, positive_max) if valid or not payload else None
 
 
 class _HonCasaWdDiagnostic(HonBaseEntity, SensorEntity):
@@ -375,6 +377,59 @@ _STAT_ROWS = (
 )
 _TEMP_KEYS = frozenset({"temp0to30", "temp40", "temp60to90"})
 _MAINTENANCE_KEYS = frozenset({"filterCleaning", "drumCleaning", "drawerCleaning"})
+_STAT_RECEIPT_KEY = "casa_wd_statistics_receipts"
+_STAT_RECEIPT_SOURCES = ("statistics_v1", "statistics_v2", "maintenance")
+
+
+def _connection_state(value):
+    """Report known connected/disconnected values only, not a guessed state."""
+    if isinstance(value, HonAttribute):
+        value = value.value
+    if type(value) is bool:
+        return value
+    if type(value) is int and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        value = value.strip().lower()
+        if value in ("true", "1", "yes", "on"):
+            return True
+        if value in ("false", "0", "no", "off"):
+            return False
+    return None
+
+
+def _statistic_receipt(data, field):
+    """Describe a field's cloud response receipt, never HA's poll time.
+
+    Temperature distribution is delivered as one nested top-level field.
+    Missing/invalid receipt metadata cannot be promoted into a receipt; a value
+    in the integration snapshot alone has unknown freshness. A known receipt
+    does not establish the appliance measurement time or live telemetry.
+    """
+    key = "temperatureUsage" if field in _TEMP_KEYS else field
+    receipt = _mapping(_mapping(data.get(_STAT_RECEIPT_KEY)).get(key))
+    at = _timestamp(receipt.get("received_at"))
+    source = receipt.get("source")
+    result = {
+        "data_status": "provenance_unknown",
+        "cloud_receipt_at": None,
+        "cloud_receipt_source": None,
+        "appliance_online_at_receipt": None,
+    }
+    if (
+        at is None
+        or source not in _STAT_RECEIPT_SOURCES
+        or ("retained" in receipt and type(receipt["retained"]) is not bool)
+    ):
+        return result
+    connected = receipt.get("device_connected")
+    result.update({
+        "data_status": "retained_cache" if receipt.get("retained") is True else "cloud_receipt_known",
+        "cloud_receipt_at": at.astimezone(timezone.utc).isoformat(),
+        "cloud_receipt_source": source,
+        "appliance_online_at_receipt": connected if type(connected) is bool else None,
+    })
+    return result
 
 
 class HonCasaWdStatisticSensor(_HonCasaWdDiagnostic):
@@ -391,10 +446,22 @@ class HonCasaWdStatisticSensor(_HonCasaWdDiagnostic):
         return {key: _number(section.get(key)) for key in ("tot", "count", "remaining", "percentage")}
 
     @property
+    def available(self):
+        # Account/coordinator health and presence still apply. The connected
+        # gate is for device telemetry and commands, not cloud statistics.
+        return (
+            supports_model(self._appliance_data)
+            and self._present
+            and self._statistic_value(_statistics(self._appliance_data)) is not None
+        )
+
+    @property
     def native_value(self):
-        if not self.available:
+        if not supports_model(self._appliance_data) or not self._present:
             return None
-        statistics = _statistics(self._appliance_data)
+        return self._statistic_value(_statistics(self._appliance_data))
+
+    def _statistic_value(self, statistics):
         if self.field == "programsCounter":
             return _nonnegative(statistics.get(self.field))
         if self.field in _TEMP_KEYS:
@@ -418,7 +485,12 @@ class HonCasaWdStatisticSensor(_HonCasaWdDiagnostic):
         if not self.available:
             return {}
         statistics = _statistics(self._appliance_data)
-        extra = {"source": casa_wd_text("diagnostic.source.statistics", "hOn statistics (integration cache)"), "field": self.field}
+        extra = {
+            "source": casa_wd_text("diagnostic.source.statistics", "hOn statistics (integration cache)"),
+            "field": self.field,
+            "appliance_online": _connection_state(_mapping(self._appliance_data.get("attributes")).get("available")),
+            **_statistic_receipt(self._appliance_data, self.field),
+        }
         if self.field in _MAINTENANCE_KEYS:
             extra.update(self._raw_maintenance(statistics))
             extra["interpretation"] = casa_wd_text("diagnostic.interpretation.maintenance", "Raw counts, not a verified threshold or due date")

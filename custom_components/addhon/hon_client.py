@@ -1402,7 +1402,8 @@ class HonClient:
         Shared by the HTTP poll (async_get_appliances_data) and the realtime
         snapshot so the two never diverge in shape. Reads only, no network.
         """
-        return {
+        source_statistics = getattr(appliance, "statistics", None)
+        entry = {
             "appliance": appliance,
             "type": _get_type(appliance),
             "name": _get_name(appliance),
@@ -1410,11 +1411,19 @@ class HonClient:
             "serial": _get_serial(appliance),
             "mac": _get_mac(appliance),
             "attributes": _get_attributes(appliance),
-            "statistics": _debug_container_to_dict(
-                getattr(appliance, "statistics", None), "statistics"
-            ),
+            "statistics": _debug_container_to_dict(source_statistics, "statistics"),
             "settings": dict(appliance.settings) if hasattr(appliance, "settings") else {},
         }
+        if entry["type"] == "WD" and entry["model"] == "HWD100BD1499U1NI":
+            try:
+                receipt_reader = getattr(appliance, "casa_wd_statistics_receipts", None)
+                if callable(receipt_reader):
+                    entry["casa_wd_statistics_receipts"] = receipt_reader(
+                        entry["statistics"], source_statistics
+                    )
+            except Exception:  # noqa: BLE001 - optional metadata must not cost a snapshot
+                pass
+        return entry
 
     def retire_appliances(self, macs: Any) -> None:
         """Stop polling the appliances the account no longer holds (owner's decision
