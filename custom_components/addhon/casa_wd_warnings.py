@@ -11,6 +11,7 @@ from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 from types import MappingProxyType
 
+from .casa_wd_locale import casa_wd_text
 from .casa_wd_diagnostics import (
     _HonCasaWdDiagnostic,
     _timestamp,
@@ -101,7 +102,7 @@ class HonCasaWdWarningEvidenceSensor(_HonCasaWdDiagnostic):
     def __init__(self, coordinator, appliance_id):
         super().__init__(
             coordinator, appliance_id, "warning_evidence",
-            "Verifica avvisi dosaggio", "mdi:clipboard-pulse-outline", True,
+            casa_wd_text("name.warning_evidence", "Dosing warning verification"), "mdi:clipboard-pulse-outline", True,
         )
 
     @property
@@ -109,7 +110,7 @@ class HonCasaWdWarningEvidenceSensor(_HonCasaWdDiagnostic):
         if not self.available:
             return None
         # The state is about the integration, not the contents of the reservoir.
-        return "mappatura_da_validare" if not VALIDATED_WARNING_CODES else "mappatura_parziale"
+        return casa_wd_text("warning.state.unverified", "mapping_unverified") if not VALIDATED_WARNING_CODES else casa_wd_text("warning.state.partial", "mapping_partial")
 
     @property
     def extra_state_attributes(self):
@@ -117,9 +118,9 @@ class HonCasaWdWarningEvidenceSensor(_HonCasaWdDiagnostic):
             return {}
         now = datetime.now(timezone.utc)
         return {
-            "interpretation": "Codici grezzi, non livelli serbatoio; nessun avviso attivo dedotto",
+            "interpretation": casa_wd_text("warning.interpretation", "Raw codes, not reservoir levels; no active warning inferred"),
             "correlation_window_minutes": int(CORRELATION_WINDOW.total_seconds() // 60),
-            "receipt_meaning": "Ultimo cambio ricevuto dal cloud, non l'ultimo polling",
+            "receipt_meaning": casa_wd_text("warning.receipt_meaning", "Last change received from cloud, not last poll"),
             "candidates": {
                 field: {
                     **warning_evidence(self._appliance_data, field, now),

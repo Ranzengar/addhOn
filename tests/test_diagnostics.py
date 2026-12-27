@@ -5752,6 +5752,83 @@ class RegistryDegradationTest(unittest.TestCase):
                 )
 
 
+class CasaWdAutodoseSourceTest(unittest.TestCase):
+    """The staged options use the same schema/model gate in the diagnostics walk."""
+
+    @staticmethod
+    def _fixture():
+        from custom_components.addhon.casa_wd_autodose import CASA_WD_MODEL
+        from custom_components.addhon.client.engine.parameter.fixed import HonParameterFixed
+        from custom_components.addhon.client.engine.parameter.range import HonParameterRange
+
+        # All values are synthetic; use the actual parameter types and schema
+        # contract rather than mocking the registration capability decision.
+        params = {
+            name: HonParameterFixed(
+                name, {"typology": "fixed", "fixedValue": "1"}, "ancillaryParameters"
+            )
+            for name in ("remoteVisible", "remoteActionable")
+        }
+        for name in ("autoDetergentStatus", "autoSoftenerStatus"):
+            params[name] = HonParameterRange(
+                name,
+                {
+                    "typology": "range", "minimumValue": 0, "maximumValue": 1,
+                    "incrementValue": 1, "defaultValue": 0,
+                },
+                "parameters",
+            )
+        appliance = types.SimpleNamespace(
+            appliance_type="WD", model_name=CASA_WD_MODEL, options={},
+        )
+        category = types.SimpleNamespace(
+            parameters=params, data={}, ancillary_group={},
+            rule_targets=set(), appliance=appliance,
+        )
+        appliance.commands = {
+            "startProgram": types.SimpleNamespace(categories={"synthetic": category})
+        }
+        return {
+            "type": "WD", "model": CASA_WD_MODEL, "appliance": appliance,
+            "attributes": {"autoDetergentStatus": "1", "autoSoftenerStatus": "1"},
+        }, category
+
+    def test_exact_model_and_schema_sources_are_staged_not_shadow(self):
+        data, _category = self._fixture()
+        attrs, params, sources, _missing = diagnostics._mapped_sets("WD", data)
+        for key, param in (
+            ("casa_wd_autodose_detergent", "autoDetergentStatus"),
+            ("casa_wd_autodose_softener", "autoSoftenerStatus"),
+        ):
+            tag = f"switch.opt_{key}"
+            self.assertIn(param, params)
+            self.assertNotIn(param, attrs)
+            self.assertEqual(sources[tag], {
+                "read": [f"startProgram.{param}"], "write": [param],
+            })
+            other, _ = self._fixture()
+            other["model"] = "synthetic-other-model"
+            self.assertNotIn(tag, diagnostics._mapped_sets("WD", other)[2])
+            self.assertNotIn(tag, diagnostics._mapped_sets("WM")[2])
+
+    def test_schema_or_model_change_drops_stale_mapping(self):
+        data, category = self._fixture()
+        detergent = "switch.opt_casa_wd_autodose_detergent"
+        softener = "switch.opt_casa_wd_autodose_softener"
+        self.assertIn(detergent, diagnostics._mapped_sets("WD", data)[2])
+        category.parameters.pop("autoDetergentStatus")
+        attrs, params, sources, _missing = diagnostics._mapped_sets("WD", data)
+        self.assertNotIn(detergent, sources)
+        self.assertNotIn("autoDetergentStatus", params)
+        self.assertNotIn("autoDetergentStatus", attrs)
+        self.assertIn(softener, sources)
+        # Both raw shadow values remain present, but cannot create a mapping.
+        data["appliance"].model_name = "synthetic-other-model"
+        _attrs, params, sources, _missing = diagnostics._mapped_sets("WD", data)
+        self.assertNotIn(softener, sources)
+        self.assertNotIn("autoSoftenerStatus", params)
+
+
 class EntitySourceDriftGuardTest(unittest.TestCase):
     """Nothing the cloud chose may reach this section, in either half."""
 
@@ -5838,7 +5915,9 @@ class EntitySourceDriftGuardTest(unittest.TestCase):
             # on TD.
             # 664 with the wine cellar's programme select, one row per zone: the
             # zone's programme code read, and its code and temperature written, on WC.
-            664,
+            # 668 with the two guarded WD autodose options: one startProgram schema
+            # read and one pending-option write name each, on WD only.
+            668,
             seen,
             f"the sweep changed to {seen} names; re-measure and update this number "
             f"deliberately, naming what joined or left it",

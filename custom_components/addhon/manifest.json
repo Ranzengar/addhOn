@@ -5,7 +5,7 @@
     "@tis24dev"
   ],
   "config_flow": true,
-  "documentation": "https://github.com/tis24dev/addhOn",
+  "documentation": "https://github.com/Ranzengar/addhOn/blob/casa-wd/docs/wd-native-extension.md",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/tis24dev/addhOn/issues",
   "requirements": [

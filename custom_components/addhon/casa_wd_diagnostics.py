@@ -19,6 +19,7 @@ import re
 from homeassistant.components.sensor import SensorDeviceClass, SensorEntity
 from homeassistant.const import EntityCategory
 
+from .casa_wd_locale import casa_wd_text
 from .base_entity import HonBaseEntity
 from .client.engine.attributes import HonAttribute
 from .const import APPLIANCE_WD
@@ -65,43 +66,43 @@ WITHHELD_TECHNICAL = frozenset(
 )
 
 # Key, name (all explicitly raw), icon, enabled by default.
-# Native Italian names deliberately avoid requiring a translation-file change.
+# Legacy presentation strings retain their localized values in the resource.
 # Separate from the user's staged option controls; no binary/device-class
 # semantics or units are assigned to codes whose meanings remain unverified.
 # Every one of the 30 unmatched settable catalogue IDs receives its own raw
 # sensor. The additional technical/absent catalogue IDs are disabled by
 # default and still registered for manual read-only enablement.
 RAW_FIELDS = (
-    ("autoDetergentStatus", "Autodosaggio detersivo", "mdi:cup-water", True),
-    ("autoSoftenerStatus", "Autodosaggio ammorbidente", "mdi:cup-water", True),
-    ("detWarn", "Segnale detersivo", "mdi:alert-circle-outline", True),
-    ("softWarn", "Segnale ammorbidente", "mdi:alert-circle-outline", True),
-    ("detergentType", "Tipo detersivo", "mdi:cup-water", True),
-    ("buzzerDisabled", "Suoneria impostata", "mdi:volume-off", True),
-    ("buzzerDisabledCurrent", "Suoneria corrente", "mdi:volume-off", True),
-    ("dryStatus", "Stato asciugatura", "mdi:tumble-dryer", True),
-    ("dryTime", "Tempo asciugatura", "mdi:timer-outline", True),
-    ("remainingMainWashTime", "Tempo residuo lavaggio principale", "mdi:timer-outline", True),
-    ("delayStatus", "Flag ritardo", "mdi:clock-outline", True),
-    ("dryProgFlag", "Flag programma asciugatura", "mdi:tumble-dryer", True),
-    ("remainingStandbyTime", "Tempo residuo standby", "mdi:timer-outline", False),
-    ("standbyTimeExtended", "Indicatore estensione standby", "mdi:timer-outline", False),
-    ("airWashTempLevel", "Livello temperatura i-Refresh", "mdi:thermometer", False),
-    ("airWashTime", "Tempo i-Refresh", "mdi:timer-outline", False),
-    ("washSpeed", "Codice velocità lavaggio", "mdi:rotate-3d-variant", False),
-    ("washerDryIntensity", "Intensità lavaggio/asciugatura", "mdi:tune-variant", False),
-    ("temp0to30", "Contatore temperatura 0–30 (shadow)", "mdi:thermometer-low", False),
-    ("temp40", "Contatore temperatura 40 (shadow)", "mdi:thermometer", False),
-    ("temp60to90", "Contatore temperatura 60–90 (shadow)", "mdi:thermometer-high", False),
+    ("autoDetergentStatus", casa_wd_text("raw_name.autoDetergentStatus", "Detergent auto-dose"), "mdi:cup-water", True),
+    ("autoSoftenerStatus", casa_wd_text("raw_name.autoSoftenerStatus", "Softener auto-dose"), "mdi:cup-water", True),
+    ("detWarn", casa_wd_text("raw_name.detWarn", "Detergent signal"), "mdi:alert-circle-outline", True),
+    ("softWarn", casa_wd_text("raw_name.softWarn", "Softener signal"), "mdi:alert-circle-outline", True),
+    ("detergentType", casa_wd_text("raw_name.detergentType", "Detergent type"), "mdi:cup-water", True),
+    ("buzzerDisabled", casa_wd_text("raw_name.buzzerDisabled", "Buzzer setting"), "mdi:volume-off", True),
+    ("buzzerDisabledCurrent", casa_wd_text("raw_name.buzzerDisabledCurrent", "Current buzzer setting"), "mdi:volume-off", True),
+    ("dryStatus", casa_wd_text("raw_name.dryStatus", "Drying status"), "mdi:tumble-dryer", True),
+    ("dryTime", casa_wd_text("raw_name.dryTime", "Drying time"), "mdi:timer-outline", True),
+    ("remainingMainWashTime", casa_wd_text("raw_name.remainingMainWashTime", "Remaining main wash time"), "mdi:timer-outline", True),
+    ("delayStatus", casa_wd_text("raw_name.delayStatus", "Delay flag"), "mdi:clock-outline", True),
+    ("dryProgFlag", casa_wd_text("raw_name.dryProgFlag", "Drying programme flag"), "mdi:tumble-dryer", True),
+    ("remainingStandbyTime", casa_wd_text("raw_name.remainingStandbyTime", "Remaining standby time"), "mdi:timer-outline", False),
+    ("standbyTimeExtended", casa_wd_text("raw_name.standbyTimeExtended", "Standby extension indicator"), "mdi:timer-outline", False),
+    ("airWashTempLevel", casa_wd_text("raw_name.airWashTempLevel", "i-Refresh temperature level"), "mdi:thermometer", False),
+    ("airWashTime", casa_wd_text("raw_name.airWashTime", "i-Refresh time"), "mdi:timer-outline", False),
+    ("washSpeed", casa_wd_text("raw_name.washSpeed", "Wash speed code"), "mdi:rotate-3d-variant", False),
+    ("washerDryIntensity", casa_wd_text("raw_name.washerDryIntensity", "Wash/dry intensity"), "mdi:tune-variant", False),
+    ("temp0to30", casa_wd_text("raw_name.temp0to30", "Temperature count 0-30 (shadow)"), "mdi:thermometer-low", False),
+    ("temp40", casa_wd_text("raw_name.temp40", "Temperature count 40 (shadow)"), "mdi:thermometer", False),
+    ("temp60to90", casa_wd_text("raw_name.temp60to90", "Temperature count 60-90 (shadow)"), "mdi:thermometer-high", False),
     # Additional catalogue-only keys (no duplicate rows for the five overlaps).
     *((field, f"i-Refresh {field}", "mdi:code-tags", False)
       for field in CATALOGUE_FIELDS if field.startswith("airWashPara")),
-    ("dryOption", "Codice opzione asciugatura", "mdi:tumble-dryer", False),
-    ("dryTimeMM", "Campo asciugatura dryTimeMM", "mdi:timer-outline", False),
-    ("energyLabel", "Metadato energyLabel", "mdi:tag-outline", False),
-    ("programCluster", "Metadato programCluster", "mdi:code-tags", False),
-    ("programFamily", "Metadato programFamily", "mdi:code-tags", False),
-    ("remainingTime", "Campo catalogo remainingTime", "mdi:timer-outline", False),
+    ("dryOption", casa_wd_text("raw_name.dryOption", "Drying option code"), "mdi:tumble-dryer", False),
+    ("dryTimeMM", casa_wd_text("raw_name.dryTimeMM", "Drying field dryTimeMM"), "mdi:timer-outline", False),
+    ("energyLabel", casa_wd_text("raw_name.energyLabel", "Metadata energyLabel"), "mdi:tag-outline", False),
+    ("programCluster", casa_wd_text("raw_name.programCluster", "Metadata programCluster"), "mdi:code-tags", False),
+    ("programFamily", casa_wd_text("raw_name.programFamily", "Metadata programFamily"), "mdi:code-tags", False),
+    ("remainingTime", casa_wd_text("raw_name.remainingTime", "Catalogue field remainingTime"), "mdi:timer-outline", False),
 )
 
 # Scalar-only constraint: arbitrary strings, dicts, IDs, logs and other blobs
@@ -296,7 +297,7 @@ class _HonCasaWdDiagnostic(HonBaseEntity, SensorEntity):
 class HonCasaWdRawSensor(_HonCasaWdDiagnostic):
     def __init__(self, coordinator, appliance_id, field, name, icon, enabled):
         super().__init__(
-            coordinator, appliance_id, f"raw_{field}", f"{name} (dato grezzo)", icon, enabled
+            coordinator, appliance_id, f"raw_{field}", f"{name} {casa_wd_text('raw_name.suffix', '(raw data)')}", icon, enabled
         )
         self.field = field
 
@@ -315,7 +316,7 @@ class HonCasaWdRawSensor(_HonCasaWdDiagnostic):
         # polling timestamp. Unchanged cloud values do not move received_at.
         return {
             "field": self.field,
-            "source": "hOn shadow (ultima ricezione confermata)",
+            "source": casa_wd_text("diagnostic.source.shadow", "hOn shadow (last confirmed receipt)"),
             "received_at": at,
             "received_via": via,
         } if value is not None else {"field": self.field}
@@ -326,7 +327,7 @@ class HonCasaWdTechnicalSensor(_HonCasaWdDiagnostic):
     def __init__(self, coordinator, appliance_id):
         super().__init__(
             coordinator, appliance_id, "technical_inventory",
-            "Inventario telemetria tecnica (diagnostica)", "mdi:code-braces", False
+            casa_wd_text("name.technical_inventory", "Technical telemetry inventory (diagnostic)"), "mdi:code-braces", False
         )
 
     def _values(self):
@@ -348,7 +349,7 @@ class HonCasaWdTechnicalSensor(_HonCasaWdDiagnostic):
         if not values:
             return {}
         return {
-            "source": "hOn shadow (ultima ricezione confermata)",
+            "source": casa_wd_text("diagnostic.source.shadow", "hOn shadow (last confirmed receipt)"),
             "audited_field_count": len(TECHNICAL_FIELDS),
             "observed_values": values,
             "withheld_fields": sorted(WITHHELD_TECHNICAL),
@@ -360,17 +361,17 @@ class HonCasaWdTechnicalSensor(_HonCasaWdDiagnostic):
 # physical; no long-term state_class claimed. Three percentages explicitly
 # validate 0..100. No arbitrary logs or complete payloads.
 _STAT_ROWS = (
-    ("programsCounter", "Contatore statistiche hOn", "mdi:counter", True),
-    ("temp0to30", "Distribuzione lavaggi 0–30 °C", "mdi:thermometer-low", True),
-    ("temp40", "Distribuzione lavaggi 40 °C", "mdi:thermometer", True),
-    ("temp60to90", "Distribuzione lavaggi 60–90 °C", "mdi:thermometer-high", True),
-    ("filterCleaning", "Statistiche pulizia filtro (grezzo)", "mdi:filter", False),
-    ("drumCleaning", "Statistiche pulizia cestello (grezzo)", "mdi:washing-machine", False),
-    ("drawerCleaning", "Statistiche pulizia cassetto (grezzo)", "mdi:drawer", True),
-    ("lastCheckup", "Ultimo check-up hOn", "mdi:calendar-check", True),
-    ("mostUsedPrograms", "Programmi più utilizzati (campione hOn)", "mdi:format-list-numbered", True),
-    ("loadingPercentage", "Rilevazioni carico (campione hOn)", "mdi:weight", True),
-    ("resultCode", "Codice risposta statistiche (grezzo)", "mdi:code-tags", False),
+    ("programsCounter", casa_wd_text("stat_name.programsCounter", "hOn statistics count"), "mdi:counter", True),
+    ("temp0to30", casa_wd_text("stat_name.temp0to30", "Wash distribution 0-30 degrees C"), "mdi:thermometer-low", True),
+    ("temp40", casa_wd_text("stat_name.temp40", "Wash distribution 40 degrees C"), "mdi:thermometer", True),
+    ("temp60to90", casa_wd_text("stat_name.temp60to90", "Wash distribution 60-90 degrees C"), "mdi:thermometer-high", True),
+    ("filterCleaning", casa_wd_text("stat_name.filterCleaning", "Filter cleaning statistics (raw)"), "mdi:filter", False),
+    ("drumCleaning", casa_wd_text("stat_name.drumCleaning", "Drum cleaning statistics (raw)"), "mdi:washing-machine", False),
+    ("drawerCleaning", casa_wd_text("stat_name.drawerCleaning", "Drawer cleaning statistics (raw)"), "mdi:drawer", True),
+    ("lastCheckup", casa_wd_text("stat_name.lastCheckup", "Last hOn check-up"), "mdi:calendar-check", True),
+    ("mostUsedPrograms", casa_wd_text("stat_name.mostUsedPrograms", "Most used programmes (hOn sample)"), "mdi:format-list-numbered", True),
+    ("loadingPercentage", casa_wd_text("stat_name.loadingPercentage", "Load readings (hOn sample)"), "mdi:weight", True),
+    ("resultCode", casa_wd_text("stat_name.resultCode", "Statistics response code (raw)"), "mdi:code-tags", False),
 )
 _TEMP_KEYS = frozenset({"temp0to30", "temp40", "temp60to90"})
 _MAINTENANCE_KEYS = frozenset({"filterCleaning", "drumCleaning", "drawerCleaning"})
@@ -417,17 +418,17 @@ class HonCasaWdStatisticSensor(_HonCasaWdDiagnostic):
         if not self.available:
             return {}
         statistics = _statistics(self._appliance_data)
-        extra = {"source": "hOn statistics (cache dell'integrazione)", "field": self.field}
+        extra = {"source": casa_wd_text("diagnostic.source.statistics", "hOn statistics (integration cache)"), "field": self.field}
         if self.field in _MAINTENANCE_KEYS:
             extra.update(self._raw_maintenance(statistics))
-            extra["interpretation"] = "Contatori grezzi, non soglia o scadenza verificata"
+            extra["interpretation"] = casa_wd_text("diagnostic.interpretation.maintenance", "Raw counts, not a verified threshold or due date")
         elif self.field == "mostUsedPrograms":
             extra["rows"] = _programme_rows(statistics)
-            extra["interpretation"] = "Campione restituito, periodo non dichiarato"
+            extra["interpretation"] = casa_wd_text("diagnostic.interpretation.programmes", "Returned sample; period unspecified")
         elif self.field == "loadingPercentage":
             counts = _load_counts(statistics)
             extra["records_with_positive_max"] = counts[1] if counts is not None else None
-            extra["interpretation"] = "Numero rilevazioni, non percentuale di riempimento"
+            extra["interpretation"] = casa_wd_text("diagnostic.interpretation.loading", "Number of readings, not fill percentage")
         return extra
 
 

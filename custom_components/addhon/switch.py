@@ -49,6 +49,7 @@ from .casa_wd_autodose import (
     record_autodose_stage as casa_wd_record_stage,
     supports_autodose as casa_wd_supports_autodose,
 )
+from .casa_wd_locale import casa_wd_text
 from .const import (
     APPLIANCE_AC,
     APPLIANCE_AP,
@@ -1710,12 +1711,12 @@ class HonCasaWdAutoDoseSwitch(HonProgramOptionSwitch):
 
     def __init__(self, coordinator, appliance_id: str, description, client=None) -> None:
         super().__init__(coordinator, appliance_id, description, client)
-        # Casa-only names, independent of upstream translation files.
+        # Preserve the existing localized names across source migrations.
         self._attr_translation_key = None
         self._attr_name = (
-            "Autodosaggio detersivo (prossimo avvio, sperimentale)"
+            casa_wd_text("switch.name.detergent", "Detergent auto-dose (next start, experimental)")
             if self._param == "autoDetergentStatus"
-            else "Autodosaggio ammorbidente (prossimo avvio, sperimentale)"
+            else casa_wd_text("switch.name.softener", "Softener auto-dose (next start, experimental)")
         )
 
     def _selected_option_param(self, drop=()):
@@ -1757,10 +1758,11 @@ class HonCasaWdAutoDoseSwitch(HonProgramOptionSwitch):
 
     def _stage(self, value: str) -> None:
         if type(value) is not str or value not in ("0", "1") or not self.available:
-            raise HomeAssistantError(
-                "Casa: autodosaggio non disponibile per questo programma o stato. "
-                "Verificare remoto e sicurezza, selezionare un programma compatibile."
-            )
+            raise HomeAssistantError(casa_wd_text(
+                "switch.autodose_unavailable",
+                "Casa: auto-dose unavailable for this programme or state. "
+                "Check remote control and safety, then select a compatible programme.",
+            ))
         # Wrap only the native local buffer. Record category/schema proof after
         # staging succeeds, so a stale or externally inserted option cannot
         # authorize a future Start. No device command is sent here.

@@ -12,6 +12,7 @@ from decimal import Decimal
 import json
 import re
 
+from .casa_wd_locale import casa_wd_text
 from .casa_wd_diagnostics import _HonCasaWdDiagnostic
 from .client.engine.parameter.base import HonParameter
 from .client.engine.parameter.fixed import HonParameterFixed
@@ -808,7 +809,7 @@ def export_program_capabilities(data):
     try:
         _, categories = _catalog(data)
         result = {
-            "source": "hOn catalogo in cache (sola lettura)",
+            "source": casa_wd_text("capability.source.export", "hOn cached catalogue (read only)"),
             "projection_version": PROJECTION_VERSION,
             "audited_count": len(AUDITED_CATEGORIES),
             "present_count": sum(code in categories for code in AUDITED_CATEGORIES),
@@ -838,9 +839,9 @@ def _bounded_attributes(data, coordinator, appliance_id):
     summary = project_catalog_summary(data)
     detail, source = _selected_projection(data, coordinator, appliance_id)
     attributes = {
-        "source": "hOn catalogo in cache (sola lettura; non stato fisico)",
+        "source": casa_wd_text("capability.source.entity", "hOn cached catalogue (read only; not physical state)"),
         "projection_version": PROJECTION_VERSION,
-        "scope": "Modello e categorie auditati; nessuna autorizzazione di scrittura",
+        "scope": casa_wd_text("capability.scope", "Audited model and categories; no write authorization"),
         "catalog_count": len(summary),
         "catalog_columns": ["remote_visible", "remote_actionable", "settable_count", "core_settable_fields"],
         "catalog": {}, "selected_source": source, "selected": None,
@@ -878,7 +879,7 @@ class HonCasaWdCapabilitySensor(_HonCasaWdDiagnostic):
     def __init__(self, coordinator, appliance_id):
         super().__init__(
             coordinator, appliance_id, "catalogue_capabilities",
-            "Capacità dei programmi (diagnostica)", "mdi:list-box-outline", False,
+            casa_wd_text("name.catalogue_capabilities", "Programme capabilities (diagnostic)"), "mdi:list-box-outline", False,
         )
 
     @property

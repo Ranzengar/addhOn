@@ -11,6 +11,7 @@ import ast
 import dataclasses
 import logging
 import hashlib
+import importlib.util
 import os
 import weakref
 import math
@@ -42,6 +43,7 @@ def _source_root():
                 "button.py", "sensor.py", "switch.py", "diagnostics.py",
                 "casa_wd_autodose.py", "casa_wd_diagnostics.py", "casa_wd_warnings.py",
                 "casa_wd_capabilities.py", "casa_wd_dry_refresh.py",
+                "casa_wd_locale.py", "translations/casa_wd/it.json",
             )
             missing = [name for name in required if not (candidate / name).is_file()]
             if missing:
@@ -52,6 +54,15 @@ def _source_root():
 BASE = _source_root()
 SOURCE = BASE
 DEVICE_ID='fake-unit'
+
+def load_locale(path=SOURCE):
+    """Execute the actual packaged localization loader, including its resource."""
+    spec = importlib.util.spec_from_file_location(
+        "casa_wd_locale_for_ast_harness", path / "casa_wd_locale.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 class HomeAssistantError(Exception):
     def __init__(self,*args,**kwargs):
@@ -214,6 +225,7 @@ def load_driver(path):
         action_turn=_network_denied,in_program_turn=_network_denied,snapshot_params=_network_denied,restore_params=_network_denied,
         async_dispatch_patch=_network_denied,shadow_unsynced=lambda *a:False,
         _SETTINGS_SWITCHES={},_COOLING_TYPES=('FR','FRE','REF'),
+        casa_wd_text=load_locale(path).casa_wd_text,
     )
     # If parent obtained const.py, extract literals needed by real algorithms.
     const=path/'const.py'

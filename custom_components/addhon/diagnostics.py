@@ -3137,11 +3137,18 @@ def _note_missing_registry(module: str, failed: list[str]) -> None:
 
 
 def _mapped_sets(
-    app_type,
+    app_type, data: Mapping | None = None,
 ) -> tuple[
     set[str], set[str], dict[str, dict[str, list[str]] | None] | None, list[str]
 ]:
     """(mapped attribute keys, mapped params, entity sources, missing modules).
+
+    When the coordinator data is provided for a real dump, the experimental
+    WD autodose rows are limited to the exact model and supported command
+    schema, using the same read-only capability gate as switch registration.
+    With no data, the static index includes those WD candidates so tools
+    inspecting the per-type description tables can enumerate all declared
+    options without needing a connected appliance.
 
     Registries are imported lazily so diagnostics.py keeps a tiny top-level import
     surface and cannot be caught in an import cycle, and each import is guarded on
@@ -3271,8 +3278,10 @@ def _mapped_sets(
     try:
         from .switch import (
             _AIR_PURIFIER_SWITCHES,
+            _CASA_WD_AUTODOSE_SWITCHES,
             _PROGRAM_OPTION_SWITCHES,
             _SETTINGS_SWITCHES,
+            casa_wd_supports_autodose,
         )
     except Exception:  # noqa: BLE001 - a dump must degrade, never raise
         _AIR_PURIFIER_SWITCHES, _PROGRAM_OPTION_SWITCHES, _SETTINGS_SWITCHES = (
@@ -3280,6 +3289,8 @@ def _mapped_sets(
             (),
             {},
         )
+        _CASA_WD_AUTODOSE_SWITCHES = ()
+        casa_wd_supports_autodose = None
         _note_missing_registry("switch", unavailable)
 
     # ONE pass per table: the coverage sets get the DECLARED names (unchanged --
@@ -3392,6 +3403,25 @@ def _mapped_sets(
             mapped_params.add(desc.param)
             sources[f"{prefix}{desc.key}"] = _source_row(
                 read=[desc.param, f"{STARTPROGRAM_COMMAND}.{desc.param}"],
+                write=[desc.param],
+            )
+    # These guarded switches do NOT read the live shadow or send a command.
+    # They read the selected program's schema/default and stage a local pending
+    # value for a future, separately validated Start. Follow their actual read
+    # and staging paths rather than borrowing the ordinary option read chain.
+    # Do not mark the bare telemetry as read by this switch.
+    if STARTPROGRAM_COMMAND:
+        for desc in _CASA_WD_AUTODOSE_SWITCHES:
+            if app_type not in desc.types:
+                continue
+            if data is not None and not (
+                casa_wd_supports_autodose
+                and casa_wd_supports_autodose(data, desc.param)
+            ):
+                continue
+            mapped_params.add(desc.param)
+            sources[f"switch.opt_{desc.key}"] = _source_row(
+                read=[f"{STARTPROGRAM_COMMAND}.{desc.param}"],
                 write=[desc.param],
             )
     if app_type == APPLIANCE_AC:
@@ -4878,7 +4908,7 @@ def _appliance_block(
     # consumers -- which is what the `_mapped_sets` docstring claims and what
     # makes `coverage.registries_unavailable` and `entities.sources` structurally
     # incapable of disagreeing.
-    mapped = _mapped_sets(app_type)
+    mapped = _mapped_sets(app_type, data)
     mapped = _drop_superseded_ref_program(mapped, app_type, appliance)
     mapped = _drop_withheld_ac_switches(mapped, app_type, appliance)
     coverage = _coverage(app_type, attributes, statistics, appliance, mapped)

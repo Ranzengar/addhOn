@@ -10,12 +10,17 @@ import copy
 from dataclasses import replace
 import importlib.util
 import sys
+import types
 import unittest
 
 from casa_wd_source_harness import SOURCE
 
 PATH = SOURCE / "casa_wd_dry_refresh.py"
-SPEC = importlib.util.spec_from_file_location("casa_dry_refresh_tested", PATH)
+PACKAGE = "casa_dry_refresh_offline_test"
+package = types.ModuleType(PACKAGE)
+package.__path__ = [str(SOURCE)]
+sys.modules[PACKAGE] = package
+SPEC = importlib.util.spec_from_file_location(f"{PACKAGE}.casa_wd_dry_refresh", PATH)
 M = importlib.util.module_from_spec(SPEC)
 sys.modules[SPEC.name] = M
 SPEC.loader.exec_module(M)
@@ -283,8 +288,16 @@ class DryRefreshPreviewTests(unittest.TestCase):
                 imports.add(n.module)
         self.assertEqual(
             imports,
-            {"__future__", "dataclasses", "decimal", "hashlib", "json", "re", "collections.abc"},
+            {"__future__", "dataclasses", "decimal", "hashlib", "json", "re", "collections.abc", "casa_wd_locale"},
         )
+        locale = ast.parse((SOURCE / "casa_wd_locale.py").read_text(encoding="utf-8"))
+        helper_imports = set()
+        for n in ast.walk(locale):
+            if isinstance(n, ast.Import):
+                helper_imports.update(x.name for x in n.names)
+            elif isinstance(n, ast.ImportFrom):
+                helper_imports.add(n.module)
+        self.assertEqual(helper_imports, {"__future__", "json", "logging", "pathlib", "types"})
 
 
 if __name__ == "__main__":

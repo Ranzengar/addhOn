@@ -17,6 +17,7 @@ import weakref
 
 from homeassistant.exceptions import HomeAssistantError
 
+from .casa_wd_locale import casa_wd_text
 from .const import APPLIANCE_WD, PROGRAM_PENDING_OPTIONS, PROGRAM_PENDING_STORE
 from .client.engine.attributes import HonAttribute
 from .client.engine.parameter.fixed import HonParameterFixed
@@ -467,8 +468,7 @@ def _schema_digest(category, field: str):
 
 def _stage_error():
     return HomeAssistantError(
-        "Casa: scelta autodosaggio non confermata o condizioni cambiate. "
-        "Riselezionare il programma e verificare remoto, macchina inattiva e sportello/blocchi. Nessun avvio inviato."
+        casa_wd_text("autodose.stage_error", "Casa: auto-dose choice not confirmed or conditions changed. Reselect the programme and check remote control, idle machine and door/locks. No start sent.")
     )
 
 

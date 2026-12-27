@@ -22,6 +22,7 @@ import json
 import re
 from collections.abc import Mapping
 
+from .casa_wd_locale import casa_wd_text
 CASA_DRY_MODEL = "HWD100BD1499U1NI"
 _MANUAL_TIMES = (30, 60, 90, 120, 150, 180, 210)
 # Only two reviewed pilot category layouts; the actual mixed category has
@@ -30,9 +31,9 @@ _PILOTS = {"hqd_dry", "hqd_cottons"}
 _CORE_DRY_FIELDS = frozenset({"dryLevel", "dryTime", "dryTimeMM"})
 _DRY_FIELDS = _CORE_DRY_FIELDS | {"dryOption", "dryProgFlag", "programType"}
 _REFRESH_LABELS = {
-    "h1": ("H1 · Lana", 38),
-    "h2": ("H2 · Camicie", 38),
-    "h3": ("H3 · Cotone", 48),
+    "h1": (casa_wd_text("refresh.label.h1", "H1 - Wool"), 38),
+    "h2": (casa_wd_text("refresh.label.h2", "H2 - Shirts"), 38),
+    "h3": (casa_wd_text("refresh.label.h3", "H3 - Cotton"), 48),
 }
 _NUMBER = re.compile(r"[0-9]{1,16}(?:\.[0-9]{1,12})?\Z")
 _SLUG = re.compile(r"(?:hqd|iot)_[a-z0-9_]{1,80}\Z")
