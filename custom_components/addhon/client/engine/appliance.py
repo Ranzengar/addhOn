@@ -14,16 +14,25 @@ sync_*. `api` is OUR transport.api.HonApi.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import math
 import re
 from collections.abc import Mapping
+from threading import RLock
+from contextlib import nullcontext
+from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from time import monotonic
 from types import MappingProxyType
 from typing import Any, Optional
 
 from ...command_diagnostics import observe_shadow_read
+from ...error_codes import (
+    AUTH_TIMEOUT, CLIENT_SHUTDOWN, CONNECTION_REFUSED, DECODE_ERROR, DNS_FAILURE,
+    LOOP_TIMEOUT, NETWORK_TIMEOUT, RATE_LIMITED, REFRESH_TIMEOUT, SERVER_ERROR,
+    TLS_FAILURE, classify,
+)
 from ..catalog_repository import CommandCatalogRepository
 from ..helpers import parse_cloud_timestamp
 from . import cycle_log as _cycle_log
@@ -49,9 +58,8 @@ _UNREAD = object()
 # dashboard shows a cycle for (apk2 decomp.txt @2588640-2588665); the dishwasher's adds
 # 4. The app's context read also takes test 8 (@3398666-3398745), left out so that one
 # set rules the name, the select and the cycle edges alike (review of PR #139, S4).
-# Shadow keys never copied into a command, by appliance type (issue #152). On a real
-# AC (2026-11-23) a delivered `settings` send with echoStatus=1 left the shadow at 0,
-# its lastUpdate frozen since 2025-02-10: the shadow does not follow that parameter.
+# Shadow keys never copied into a command, by appliance type (issue #152). The
+# AC echoStatus shadow does not reliably follow the parameter sent to the device.
 # Copying it would put the stale value back into `settings`, and the next whole-group
 # send (temperature, fan, any switch) would undo what Home Assistant wrote. The command
 # keeps the last written value instead (kept across a restart by the switch), and the
@@ -102,24 +110,15 @@ _STATISTICS_SHAPES: dict[str, tuple[type, ...]] = {
     "temperatureUsage": (dict,),
     "loadingPercentage": (list,),
 }
-# A v2 answer carrying one of these with a value is an error body, whatever else it
-# carries: on 2026-11-08 a beta5 dump of an HQD washer showed the cloud answering a 200
-# that mixed `errorMessage`/`errorType`/`requestId` with stale statistics (a counter two
-# behind, `loadingPercentage` dated at midnight, no `resultCode`, no cleaning maps) at
-# every other poll for two hours, and the shape check let it through: the washes counter
-# swung every minute. Such an answer is discarded and the last good one kept; the
-# version does not change (the next poll asks v2 again).
+# A v2 answer carrying an error indicator is an error body even if it contains
+# statistics. Discard it and keep the last good answer without changing version.
 _STATISTICS_ERROR_KEYS = ("errorMessage", "errorType")
-# A v2 answer can be stale without saying so: on 2026-11-11 a v5.29.0 dump of an HQD
-# washer showed the cloud alternating the fresh statistics (`programsCounter` 41, rows
-# dated to the second) with an older version carrying no error key (39, rows dated at
-# midnight), and the washes counter swung 41<->39 every minute. The app compares nothing
-# (apk2 decomp.txt @4192286-4192419, `apk2/analysis/issue138-beta3/21` section 4) but
-# reads once per screen, not every minute. A v2 answer whose counter is lower than the
+# A v2 answer can contain older statistics without any error indication.
+# A v2 answer whose counter is lower than the
 # last one taken is discarded like an error body, as `stale`. This many in a row and the
 # lower counter is believed and becomes the base: a counter that really went back (an
 # appliance reset, an account moved) must not freeze the statistics until a reload. At a
-# poll a minute that is ten minutes; the alternation seen never got past one in a row.
+# poll a minute that is ten minutes.
 STALE_STATISTICS_LIMIT = 10
 # Statistics and `/maintenance-cycle` are read at most this often per appliance, plus
 # once after the end of a followed cycle (owner's decision of 2026-12-01, B7-1): every
@@ -148,15 +147,8 @@ def _blank(value: Any) -> bool:
     return value is None or (isinstance(value, str) and not value.strip())
 
 
-# A `/maintenance-cycle` answer carrying one of these with a value, or a `resultCode`
-# other than zero, is an error body and not the cleaning counters: on 2026-11-11 a
-# v5.29.0 dump of an HQD washer showed the cloud answering a 200 whose payload was
-# `resultCode "1"`, `errorCode "1003"`, `errorDescription "SQL error: "` and no cleaning
-# map, at alternate polls. Merged as it came, the cleaning binaries went unknown and the
-# three keys entered the statistics. The app checks none of them and is saved by its
-# store, which merges the payload over the maps it holds (`STORE_MAINTENANCE`, apk2
-# decomp.txt @1346088-1346113; `apk2/analysis/issue138-beta3/21`); here the answer is
-# discarded and the last good one merged in its place.
+# A maintenance-cycle answer carrying a nonblank error indicator or nonzero
+# resultCode is not cleaning data. Discard it and keep the last good cleaning map.
 _MAINTENANCE_ERROR_KEYS = ("errorCode", "errorDescription", "errorMessage", "errorType")
 
 
@@ -209,6 +201,41 @@ def _statistics_shaped(answer: Mapping[str, Any]) -> bool:
 # Casa WD v0.2.2: record cloud receipt provenance only for explicitly exposed
 # WD statistics. No endpoint, cadence or upstream cache decision changes.
 _CASA_WD_STATISTICS_MODEL = "HWD100BD1499U1NI"
+_CASA_WD_PRECISE_FIELDS = frozenset({
+    "currentElectricityUsed", "totalElectricityUsed", "currentWaterUsed", "totalWaterUsed",
+})
+_CASA_WD_START_FIELDS = {
+    "remoteCtrValid": ("1",), "machMode": ("0", "1"),
+    "doorStatus": ("0",), "doorLockStatus": ("0",), "lockStatus": ("0",),
+}
+_CASA_WD_MAX_CONTEXT_AGE = 120.0
+
+
+def _casa_wd_context_shape(answer):
+    """Return whether a context is structurally usable and contains shadow rows."""
+    if not isinstance(answer, dict) or _maintenance_error(answer) is not None:
+        return False, False
+    shadow = answer.get("shadow", {})
+    if not isinstance(shadow, dict):
+        return False, False
+    params = shadow.get("parameters", {})
+    if not isinstance(params, dict):
+        return False, False
+    for name, row in params.items():
+        if not isinstance(name, str) or not name or not isinstance(row, dict):
+            return False, False
+        if "parNewVal" not in row:
+            return False, False
+        raw = row["parNewVal"]
+        if raw is not None and type(raw) not in (str, int, float):
+            return False, False
+        if type(raw) is float and not math.isfinite(raw):
+            return False, False
+    # Ignore unrelated envelopes and reject keys that could overwrite the engine cache.
+    if "parameters" in answer:
+        return False, False
+    return bool(params or "lastConnEvent" in answer or "activity" in answer), bool(params)
+
 _CASA_WD_MAINTENANCE_FIELDS = frozenset({"filterCleaning", "drumCleaning", "drawerCleaning"})
 _CASA_WD_STATISTICS_FIELDS = frozenset(STATISTICS_KEYS) | _CASA_WD_MAINTENANCE_FIELDS | {
     "lastCheckup", "resultCode",
@@ -230,45 +257,91 @@ def _casa_wd_number(value: Any) -> Optional[float]:
         return None
 
 
-def _casa_wd_valid_statistic(key: str, value: Any) -> bool:
-    """Conservative receipt shape check; does not decide the upstream cache."""
+def _casa_wd_statistic_fingerprint(key: str, value: Any) -> Optional[str]:
+    """Freeze only the bounded projection consumed by WD diagnostic sensors.
+
+    A mutable nested response object is not proof of its original cloud value.
+    Never retain unrelated raw data or serialize a complete cloud response.
+    """
+    def numeric(raw: Any, *, signed: bool = False, whole: bool = False) -> Any:
+        if signed:
+            if type(raw) not in (str, int, float):
+                return None
+            if isinstance(raw, str) and (
+                len(raw) > 32 or not re.fullmatch(r"[+-]?[0-9]+(?:\.[0-9]+)?", raw)
+            ):
+                return None
+            try:
+                n = float(raw)
+                return raw if math.isfinite(n) and abs(n) <= 2**53 - 1 else None
+            except (ValueError, TypeError, OverflowError):
+                return None
+        n = _casa_wd_number(raw)
+        return raw if n is not None and (not whole or n.is_integer()) else None
+
+    accepted = None
     if key == "programsCounter":
-        return _casa_wd_number(value) is not None
-    if key == "mostUsedPrograms":
-        return isinstance(value, list) and (not value or any(
-            isinstance(row, dict)
-            and isinstance(row.get("programName"), str)
-            and re.fullmatch(r"(?:HQD_|IOT_|PROGRAMS\.)[A-Z0-9_.]{1,120}", row["programName"])
-            and _casa_wd_number(row.get("count")) is not None
-            for row in value[:30]
-        ))
-    if key == "loadingPercentage":
-        return isinstance(value, list) and (not value or any(
-            isinstance(row, dict)
-            and _casa_wd_number(row.get("current")) is not None
-            and _casa_wd_number(row.get("max")) is not None
-            for row in value[:100]
-        ))
-    if key == "temperatureUsage":
-        if not isinstance(value, dict) or not isinstance(value.get("tempUsageStatistics"), dict):
-            return False
-        return any(
-            number is not None and number <= 100
-            for number in (_casa_wd_number(value["tempUsageStatistics"].get(k))
-                           for k in ("temp0to30", "temp40", "temp60to90"))
-        )
-    if key in _CASA_WD_MAINTENANCE_FIELDS:
-        return isinstance(value, dict) and _casa_wd_number(value.get("count")) is not None
-    if key == "lastCheckup":
-        if not isinstance(value, str) or len(value) > 40:
-            return False
+        accepted = numeric(value, whole=True)
+    elif key == "mostUsedPrograms" and isinstance(value, list):
+        rows = []
+        for row in value[:30]:
+            if not isinstance(row, dict):
+                continue
+            name, count = row.get("programName"), numeric(row.get("count"), whole=True)
+            if isinstance(name, str) and re.fullmatch(
+                r"(?:HQD_|IOT_|PROGRAMS\.)[A-Z0-9_.]{1,120}", name
+            ) and count is not None:
+                rows.append({"programName": name, "count": count})
+        if rows or not value:
+            accepted = rows
+    elif key == "loadingPercentage" and isinstance(value, list):
+        rows = []
+        for row in value[:100]:
+            if not isinstance(row, dict):
+                continue
+            current, maximum = numeric(row.get("current")), numeric(row.get("max"))
+            if current is not None and maximum is not None:
+                rows.append({"current": current, "max": maximum})
+        if rows or not value:
+            accepted = rows
+    elif key == "temperatureUsage" and isinstance(value, dict):
+        usage = value.get("tempUsageStatistics")
+        if isinstance(usage, dict):
+            fields = {}
+            for field in ("temp0to30", "temp40", "temp60to90"):
+                raw = numeric(usage.get(field))
+                if raw is not None and float(raw) <= 100:
+                    fields[field] = raw
+            if fields:
+                accepted = {"tempUsageStatistics": fields}
+    elif key in _CASA_WD_MAINTENANCE_FIELDS and isinstance(value, dict):
+        count = numeric(value.get("count"))
+        if count is not None:
+            accepted = {"count": count}
+            for field in ("tot", "remaining", "percentage"):
+                raw = numeric(value.get(field), signed=True)
+                if raw is not None:
+                    accepted[field] = raw
+    elif key == "lastCheckup" and isinstance(value, str) and len(value) <= 40:
         try:
-            return datetime.fromisoformat(value.replace("Z", "+00:00")).utcoffset() is not None
+            if datetime.fromisoformat(value.replace("Z", "+00:00")).utcoffset() is not None:
+                accepted = value
         except (ValueError, TypeError, OverflowError):
-            return False
-    if key == "resultCode":
-        return _casa_wd_number(value) == 0
-    return False
+            pass
+    elif key == "resultCode" and _casa_wd_number(value) == 0:
+        accepted = value
+    return json.dumps(accepted, sort_keys=True, allow_nan=False) if accepted is not None else None
+
+
+def _casa_wd_statistics_transport_failure(error: BaseException) -> bool:
+    """Transport/account failures are not evidence of v2 incompatibility."""
+    code = classify(error)
+    return code.requires_reauth or code in (
+        AUTH_TIMEOUT, CLIENT_SHUTDOWN, CONNECTION_REFUSED, DECODE_ERROR, DNS_FAILURE,
+        LOOP_TIMEOUT, NETWORK_TIMEOUT, RATE_LIMITED, REFRESH_TIMEOUT, SERVER_ERROR,
+        TLS_FAILURE,
+    )
+
 
 def _casa_wd_retained_receipts(receipts: Mapping[str, Any]) -> dict[str, Any]:
     """The original receipt time is preserved when a cached value is returned."""
@@ -406,6 +479,8 @@ class HonAppliance:
         # Private evidence pairs refer to values already held by the native engine.
         # Only the small metadata projection is exported, never the paired values.
         self._casa_wd_v2_receipts: dict[str, Any] = {}
+        self._casa_wd_v1_kept: dict[str, Any] = {}
+        self._casa_wd_v1_receipts: dict[str, Any] = {}
         self._casa_wd_maintenance_receipts: dict[str, Any] = {}
         self._casa_wd_receipt_snapshot: tuple[Any, dict[str, Any]] = (None, {})
         self._attributes: dict[str, Any] = {}
@@ -458,6 +533,11 @@ class HonAppliance:
         # answer was applied (see `load_attributes`).
         self._context_reads_started = 0
         self._context_read_applied = 0
+        self._casa_wd_state_lock = RLock()
+        self._casa_wd_online = None
+        self._casa_wd_context_at = None
+        self._casa_wd_rt_event = None
+        self._casa_wd_disconnected_at = None
         self._command_payload: dict[str, str] = {}
         self._history_recovery: dict[str, str] = {}
         # (key, shadow value) pairs already reported as unsyncable: sync runs on every
@@ -469,6 +549,9 @@ class HonAppliance:
             not self._attributes.get("lastConnEvent", {}).get("category", "")
             == "DISCONNECTED"
         )
+        if self._casa_wd_statistics_supported():
+            self._connection = False
+            self._attributes["available"] = None
         # Most recent CLOUD-stamped time at which we saw realtime MQTT traffic from this
         # appliance (None until the first push). Realtime traffic is positive evidence of
         # connectivity (the hOn app trusts it): it sets `_connection` True and is compared
@@ -618,6 +701,55 @@ class HonAppliance:
         except Exception:  # noqa: BLE001 - optional metadata must not cost a poll
             return False
 
+    def casa_wd_connectivity(self):
+        """Tri-state cloud connectivity; unknown is not a positive observation."""
+        with self._casa_wd_state_lock:
+            return self._casa_wd_online
+
+    def _casa_wd_reconcile_connectivity(self, event, requested_at):
+        """Must be called under the state lock. New disconnects beat old reads."""
+        category = event.get("category") if isinstance(event, dict) else None
+        latest = self._casa_wd_rt_event
+        recent = latest is not None and 0 <= monotonic() - latest[0] < self._REALTIME_LIVENESS_TTL
+        if latest is not None and latest[1] is False and (recent or latest[0] >= requested_at):
+            online = False
+        elif category == "DISCONNECTED":
+            ts = parse_cloud_timestamp(event.get("timestampEvent"))
+            if ts is None:
+                ts = parse_cloud_timestamp(event.get("instantTime"))
+            online = bool(
+                recent and latest[1] is True and ts is not None
+                and self._last_realtime_ts is not None and self._last_realtime_ts > ts
+            )
+        elif category == "CONNECTED":
+            online = True
+        else:
+            online = latest[1] if recent else None
+        self._casa_wd_online = online
+        self._connection = online is True
+        self._attributes["available"] = online
+        if online is not True:
+            self._casa_wd_context_at = None
+
+    def casa_wd_start_permitted(self):
+        """Fail closed on stale, missing, locally modified or ambiguous evidence."""
+        with self._casa_wd_state_lock:
+            at = self._casa_wd_context_at
+            if self._casa_wd_online is not True or at is None:
+                return False
+            if not 0 <= monotonic() - at <= _CASA_WD_MAX_CONTEXT_AGE:
+                return False
+            params = self._attributes.get("parameters", {})
+            for name, allowed in _CASA_WD_START_FIELDS.items():
+                reader = getattr(params.get(name), "casa_wd_verified_value", None)
+                raw = reader(_CASA_WD_MAX_CONTEXT_AGE) if callable(reader) else None
+                # Do not let int()/str_to_float truncate a malformed flag.
+                if type(raw) in (int, float) and raw in (0, 1):
+                    raw = str(int(raw))
+                if type(raw) is not str or raw not in allowed:
+                    return False
+            return True
+
     def _casa_wd_accepted_receipts(
         self, answer: Any, source: str
     ) -> dict[str, Any]:
@@ -643,6 +775,8 @@ class HonAppliance:
                 and monotonic() - self._last_realtime_local < self._REALTIME_LIVENESS_TTL
             )
             connected = connected if known and type(connected) is bool else None
+            if hasattr(self, "_casa_wd_state_lock"):
+                connected = self.casa_wd_connectivity()
             row = {
                 "received_at": datetime.now(timezone.utc).isoformat(),
                 "source": source,
@@ -650,37 +784,51 @@ class HonAppliance:
                 "retained": False,
             }
             return {
-                key: (value, row)
+                key: (fingerprint, row)
                 for key, value in answer.items()
-                if key in _CASA_WD_STATISTICS_FIELDS and _casa_wd_valid_statistic(key, value)
+                if key in _CASA_WD_STATISTICS_FIELDS
+                and (fingerprint := _casa_wd_statistic_fingerprint(key, value)) is not None
             }
         except Exception:  # noqa: BLE001 - optional metadata must not cost a poll
             return {}
 
 
-    def casa_wd_statistics_receipts(
+    def casa_wd_statistics_snapshot(
         self, statistics: Mapping[str, Any], source_statistics: Any
-    ) -> dict[str, Any]:
-        """Cloud-receipt projection for the current coordinator snapshot only.
+    ) -> tuple[dict[str, Any], dict[str, Any]]:
+        """Detach verified values and receipts from the same cache generation.
 
-        MQTT snapshots can run on a different thread while the HTTP poll merges
-        statistics. Never attach receipt metadata to a snapshot for a different
-        value or generation. No call is made to hOn.
+        No HTTP requests. Native statistics remain untouched. If an MQTT
+        snapshot overlaps a merge, fail closed instead of assigning an older
+        receipt to newer values. Only the diagnostic allowlist is copied.
         """
-        target, evidence = self._casa_wd_receipt_snapshot
+        generation = self._casa_wd_receipt_snapshot
+        target, evidence = generation
         if (
             target is not source_statistics
             or target is not self._statistics
             or not isinstance(statistics, Mapping)
         ):
-            return {}
-        result = {
-            key: dict(row)
-            for key, (value, row) in evidence.items()
-            if key in statistics and key in target
-            and statistics[key] is value and target[key] is value
-        }
-        return result if target is self._statistics else {}
+            return {}, {}
+        values, receipts = {}, {}
+        for key, (fingerprint, row) in evidence.items():
+            if (
+                key in statistics and key in target
+                and _casa_wd_statistic_fingerprint(key, statistics[key]) == fingerprint
+                and _casa_wd_statistic_fingerprint(key, target[key]) == fingerprint
+            ):
+                # Reconstruct a detached, sanitized value, not a shallow reference
+                # that another thread could change after verification.
+                values[key] = json.loads(fingerprint)
+                receipts[key] = dict(row)
+        if target is not self._statistics or generation is not self._casa_wd_receipt_snapshot:
+            return {}, {}
+        return values, receipts
+
+    def casa_wd_statistics_receipts(
+        self, statistics: Mapping[str, Any], source_statistics: Any
+    ) -> dict[str, Any]:
+        return self.casa_wd_statistics_snapshot(statistics, source_statistics)[1]
 
     def adopt_pushed_parameter(self, name: str, data: Mapping[str, Any]) -> HonAttribute:
         """Hold a parameter a push named before any read seeded it (issue #138).
@@ -695,6 +843,18 @@ class HonAppliance:
         """
         parameters = self._attributes.setdefault("parameters", {})
         held = parameters.get(name)
+        if self._casa_wd_statistics_supported():
+            with self._casa_wd_state_lock:
+                if held is None:
+                    created = HonAttribute(
+                        dict(data), casa_wd=True, preserve_fraction=name in _CASA_WD_PRECISE_FIELDS,
+                        source="mqtt",
+                    )
+                    held = parameters.setdefault(name, created)
+                    if held is created:
+                        return held
+                held.update(dict(data), source="mqtt")
+                return held
         if held is None:
             held = HonAttribute(dict(data))
             parameters[name] = held
@@ -844,10 +1004,8 @@ class HonAppliance:
     def _watch_cycle(self, activity: Any) -> None:
         """Keep `cycle_activity` in step with the context just read (issue #130).
 
-        Lajahome, 2026-10-16: the app had last started Denim (prCode 115), Cottons
-        (also 115) was started on the panel, and Home Assistant named Denim for the
-        whole cycle, though the activity said `HQD_COTTONS`. A panel start never
-        reaches `/history` (T1), so only the activity can name it. On every read of
+        Different programs can share a prCode. A panel start may not
+        reach `/history`, so the activity must supply the program name. On every read of
         the context:
 
         - an open activity read while the shadow's `machMode` says a cycle runs, as
@@ -1225,10 +1383,8 @@ class HonAppliance:
     def _follow_panel_start(self, started: Any, previous: Any) -> None:
         """Point the active programme at the cycle a panel start runs (issue #138).
 
-        The reporter's HQD washer, 2026-10-31: Cottons (prCode 115) started on the
-        panel while the last start `/history` listed was Technical fabrics, which
-        stayed the active category: the option selects offered its lists and, at the
-        end of the cycle, the programme select fell back to it. The app's dashboard
+        A panel-started program can differ from the last program in
+        `/history`, causing incorrect option lists. The app's dashboard
         rebuilds its card from the shadow's prCode and lays the activity over it,
         unless the activity's prCode contradicts the shadow's
         (`apk2/analysis/issue138-beta3/15-app-programma-e-liste-dopo-avvio-pannello.md`
@@ -1336,6 +1492,11 @@ class HonAppliance:
 
     @connection.setter
     def connection(self, connection: bool) -> None:
+        if self._casa_wd_statistics_supported():
+            # A bare broker connect is not proof of device shadow/remote permission.
+            if connection is False:
+                self.mark_realtime_disconnected()
+            return
         self._connection = connection
 
     def mark_realtime_seen(self, timestamp: Any = None) -> None:
@@ -1361,19 +1522,24 @@ class HonAppliance:
         dict WITHOUT recomputing from `connection`, so without this the sensor would
         only flip at the next 60s poll instead of the instant the MQTT proof arrives.
         """
-        self._connection = True
-        self._attributes["available"] = True
-        # Monotonic receipt time for the freshness bound (see load_attributes). Recorded
-        # unconditionally -- even a timestamp-less message proves the appliance is live
-        # NOW -- and only ever moves forward.
-        local_now = monotonic()
-        if self._last_realtime_local is None or local_now > self._last_realtime_local:
-            self._last_realtime_local = local_now
-        ts = parse_cloud_timestamp(timestamp)
-        if ts is not None and (
-            self._last_realtime_ts is None or ts > self._last_realtime_ts
-        ):
-            self._last_realtime_ts = ts
+        casa_wd = self._casa_wd_statistics_supported()
+        with self._casa_wd_state_lock if casa_wd else nullcontext():
+            if casa_wd:
+                self._casa_wd_rt_event = (monotonic(), True)
+                self._casa_wd_online = True
+            self._connection = True
+            self._attributes["available"] = True
+            # Monotonic receipt time for the freshness bound (see load_attributes). Recorded
+            # unconditionally -- even a timestamp-less message proves the appliance is live
+            # NOW -- and only ever moves forward.
+            local_now = monotonic()
+            if self._last_realtime_local is None or local_now > self._last_realtime_local:
+                self._last_realtime_local = local_now
+            ts = parse_cloud_timestamp(timestamp)
+            if ts is not None and (
+                self._last_realtime_ts is None or ts > self._last_realtime_ts
+            ):
+                self._last_realtime_ts = ts
 
     def mark_realtime_disconnected(self) -> None:
         """Record EXPLICIT negative realtime evidence (MQTT `disconnected` / presence).
@@ -1385,10 +1551,17 @@ class HonAppliance:
         mark_realtime_seen it mirrors onto the cached `available` attribute so the
         connectivity binary_sensor reflects the disconnect immediately, not a poll later.
         """
-        self._connection = False
-        self._attributes["available"] = False
-        self._last_realtime_ts = None
-        self._last_realtime_local = None
+        casa_wd = self._casa_wd_statistics_supported()
+        with self._casa_wd_state_lock if casa_wd else nullcontext():
+            if casa_wd:
+                self._casa_wd_disconnected_at = monotonic()
+                self._casa_wd_rt_event = (self._casa_wd_disconnected_at, False)
+                self._casa_wd_online = False
+                self._casa_wd_context_at = None
+            self._connection = False
+            self._attributes["available"] = False
+            self._last_realtime_ts = None
+            self._last_realtime_local = None
 
     # --- loading ---
     async def load_commands(self) -> None:
@@ -1425,7 +1598,17 @@ class HonAppliance:
         asked = datetime.now(timezone.utc)
         # The clock `update()` reads (`context_read_within`), naive local as there.
         started = datetime.now()
-        attributes = await self.api.load_attributes(self)
+        casa_wd = self._casa_wd_statistics_supported()
+        requested_at = monotonic()
+        try:
+            attributes = await self.api.load_attributes(self)
+        except Exception:
+            if casa_wd and order >= self._context_read_applied:
+                with self._casa_wd_state_lock:
+                    self._context_read_applied = order
+                    self._casa_wd_context_at = None
+                    self._casa_wd_reconcile_connectivity(None, requested_at)
+            raise
         log = self._cycle_log
         if order < self._context_read_applied:
             _LOGGER.debug("Context read answered after a newer one: dropped")
@@ -1443,91 +1626,137 @@ class HonAppliance:
         # the setup had read seconds earlier.
         if self._last_update is None or self._last_update < started:
             self._last_update = started
-        activity = attributes.get("activity", _UNREAD)
-        rows: list[_cycle_log.ShadowRow] = []
-        for name, values in attributes.pop("shadow", {}).get("parameters", {}).items():
-            if name in self._attributes.get("parameters", {}):
-                held = self._attributes["parameters"][name]
-                if _pushed_since(held, asked):
+        if casa_wd:
+            usable, shadow_present = _casa_wd_context_shape(attributes)
+            with self._casa_wd_state_lock:
+                # The poll throttle above is intentionally separate from proof.
+                self._casa_wd_context_at = None
+                if not usable:
+                    self._casa_wd_reconcile_connectivity(None, requested_at)
+                    return False
+            attributes = dict(attributes)  # never mutate the caller's dict
+            event = attributes.get("lastConnEvent")
+            safety_rows = _CASA_WD_START_FIELDS.keys() <= attributes.get("shadow", {}).get("parameters", {}).keys()
+            attributes.pop("available", None)
+        with self._casa_wd_state_lock if casa_wd else nullcontext():
+            activity = attributes.get("activity", _UNREAD)
+            rows: list[_cycle_log.ShadowRow] = []
+            for name, values in attributes.pop("shadow", {}).get("parameters", {}).items():
+                if casa_wd:
+                    params = self._attributes.setdefault("parameters", {})
+                    held = params.get(name)
+                    if held is None:
+                        created = HonAttribute(
+                            values, casa_wd=True, preserve_fraction=name in _CASA_WD_PRECISE_FIELDS,
+                            source="rest",
+                        )
+                        held = params.setdefault(name, created)
+                        if held is created:
+                            if log is not None:
+                                rows.append(_cycle_log.ShadowRow(
+                                    name, None, _cycle_log.value_text(held), True,
+                                    stamp=values.get("lastUpdate"), new=True,
+                                ))
+                            continue
+                    before = _cycle_log.value_text(held) if log is not None else None
+                    applied = held.update(values, source="rest", rest_asked=requested_at)
+                    if log is not None:
+                        rows.append(_cycle_log.ShadowRow(
+                            name, before, _cycle_log.value_text(held) if applied else values["parNewVal"],
+                            applied,
+                        ))
                     continue
-                if log is None:
-                    held.update(values)
-                    continue
-                # `value_text`, never `str()`: a value the cloud sent as null or a
-                # number makes `HonAttribute.__str__` raise, and the read must apply.
-                before, stamped = _cycle_log.value_text(held), held.last_update
-                applied = held.update(values)
-                offered = values.get("parNewVal") if isinstance(values, dict) else values
-                rows.append(_cycle_log.ShadowRow(
-                    name, before, _cycle_log.value_text(held) if applied else offered, applied,
-                    # Only when `lastUpdate` moved: the value a push brought, read again.
-                    stamp=(
-                        values.get("lastUpdate")
-                        if isinstance(values, dict) and held.last_update != stamped
-                        else None
-                    ),
-                ))
-            else:
-                created = HonAttribute(values)
-                self._attributes.setdefault("parameters", {})[name] = created
-                if log is not None:
-                    # A key the cloud lists for the first time (issue #138), as a push
-                    # that creates one marks it; the seeding read logs none
-                    # (`_log_read`).
+                if name in self._attributes.get("parameters", {}):
+                    held = self._attributes["parameters"][name]
+                    if _pushed_since(held, asked):
+                        continue
+                    if log is None:
+                        held.update(values)
+                        continue
+                    # `value_text`, never `str()`: a value the cloud sent as null or a
+                    # number makes `HonAttribute.__str__` raise, and the read must apply.
+                    before, stamped = _cycle_log.value_text(held), held.last_update
+                    applied = held.update(values)
+                    offered = values.get("parNewVal") if isinstance(values, dict) else values
                     rows.append(_cycle_log.ShadowRow(
-                        name, None, _cycle_log.value_text(created), True,
-                        stamp=values.get("lastUpdate") if isinstance(values, dict) else None,
-                        new=True,
+                        name, before, _cycle_log.value_text(held) if applied else offered, applied,
+                        # Only when `lastUpdate` moved: the value a push brought, read again.
+                        stamp=(
+                            values.get("lastUpdate")
+                            if isinstance(values, dict) and held.last_update != stamped
+                            else None
+                        ),
                     ))
-        self._attributes |= attributes
-        # Authoritative connectivity = lastConnEvent.category (app model
-        # ApplianceConnectionState, see apk/analysis/per-type-derivations.md #5).
-        # Updating `_connection` here on every poll keeps the per-type layers that zero
-        # based on `self.connection` (td/wd/dw/ov) accurate and consistent with wm (which
-        # reads lastConnEvent). Validated live: an offline TD showed a stale machMode=1,
-        # now 0 like WM. Does not overwrite a fresher MQTT state if lastConnEvent is missing.
-        lce = self._attributes.get("lastConnEvent")
-        # Only the authoritative `category` updates connectivity. If lastConnEvent is
-        # absent, malformed, or a dict without `category`, keep the (MQTT-derived) state
-        # rather than forcing it True.
-        if isinstance(lce, dict) and "category" in lce:
-            if lce["category"] != "DISCONNECTED":
-                # A non-DISCONNECTED (e.g. CONNECTED) REST event is itself positive
-                # cloud evidence -> connected, unchanged behavior.
-                self._connection = True
+                else:
+                    created = HonAttribute(values)
+                    self._attributes.setdefault("parameters", {})[name] = created
+                    if log is not None:
+                        # A key the cloud lists for the first time (issue #138), as a push
+                        # that creates one marks it; the seeding read logs none
+                        # (`_log_read`).
+                        rows.append(_cycle_log.ShadowRow(
+                            name, None, _cycle_log.value_text(created), True,
+                            stamp=values.get("lastUpdate") if isinstance(values, dict) else None,
+                            new=True,
+                        ))
+            self._attributes |= attributes
+            # Authoritative connectivity = lastConnEvent.category (app model
+            # ApplianceConnectionState, see apk/analysis/per-type-derivations.md #5).
+            # Updating `_connection` here on every poll keeps the per-type layers that zero
+            # based on `self.connection` (td/wd/dw/ov) accurate and consistent with wm (which
+            # reads lastConnEvent). Validated live: an offline TD showed a stale machMode=1,
+            # now 0 like WM. Does not overwrite a fresher MQTT state if lastConnEvent is missing.
+            lce = self._attributes.get("lastConnEvent")
+            # Only the authoritative `category` updates connectivity. If lastConnEvent is
+            # absent, malformed, or a dict without `category`, keep the (MQTT-derived) state
+            # rather than forcing it True.
+            if not casa_wd and isinstance(lce, dict) and "category" in lce:
+                if lce["category"] != "DISCONNECTED":
+                    # A non-DISCONNECTED (e.g. CONNECTED) REST event is itself positive
+                    # cloud evidence -> connected, unchanged behavior.
+                    self._connection = True
+                else:
+                    # DISCONNECTED from REST. Realtime MQTT traffic is also authoritative
+                    # connectivity evidence, so a STALE disconnect must NOT clobber a device
+                    # we KNOW is live. We keep it online only when the realtime evidence is
+                    # BOTH:
+                    #   * NEWER than this disconnect event (cloud-vs-cloud ordering, so a
+                    #     genuinely later disconnect wins -> self-correcting); AND
+                    #   * RECENT in wall-clock terms (within _REALTIME_LIVENESS_TTL), so a
+                    #     once-seen realtime time cannot pin a now-silent appliance online
+                    #     forever while the cloud's lastConnEvent stays frozen in the past
+                    #     (the exact failure the washer's frozen 13:35 disconnect would cause
+                    #     after the device stops talking). Past the window we defer to REST.
+                    # If either timestamp is missing/unparseable we cannot order -> honor the
+                    # DISCONNECTED (prior REST-only behavior). Prefer epoch-ms `timestampEvent`;
+                    # fall back to ISO `instantTime` when absent OR explicitly null.
+                    disconnect_ts = parse_cloud_timestamp(lce.get("timestampEvent"))
+                    if disconnect_ts is None:
+                        disconnect_ts = parse_cloud_timestamp(lce.get("instantTime"))
+                    realtime_ts = self._last_realtime_ts
+                    realtime_newer = (
+                        realtime_ts is not None
+                        and disconnect_ts is not None
+                        and realtime_ts > disconnect_ts
+                    )
+                    realtime_fresh = self._last_realtime_local is not None and (
+                        monotonic() - self._last_realtime_local
+                        < self._REALTIME_LIVENESS_TTL
+                    )
+                    # Newer-than-disconnect AND still fresh -> trust realtime; else offline.
+                    self._connection = realtime_newer and realtime_fresh
+            # `available` UNIVERSAL (even for types without a per-type layer, e.g. AC):
+            # connectivity is first-class as in the app. The per-type layer re-sets it (same value).
+            if casa_wd:
+                with self._casa_wd_state_lock:
+                    self._casa_wd_reconcile_connectivity(event, requested_at)
+                    if (
+                        shadow_present and safety_rows and self._casa_wd_online is True
+                        and (self._casa_wd_disconnected_at is None or self._casa_wd_disconnected_at < requested_at)
+                    ):
+                        self._casa_wd_context_at = requested_at
             else:
-                # DISCONNECTED from REST. Realtime MQTT traffic is also authoritative
-                # connectivity evidence, so a STALE disconnect must NOT clobber a device
-                # we KNOW is live. We keep it online only when the realtime evidence is
-                # BOTH:
-                #   * NEWER than this disconnect event (cloud-vs-cloud ordering, so a
-                #     genuinely later disconnect wins -> self-correcting); AND
-                #   * RECENT in wall-clock terms (within _REALTIME_LIVENESS_TTL), so a
-                #     once-seen realtime time cannot pin a now-silent appliance online
-                #     forever while the cloud's lastConnEvent stays frozen in the past
-                #     (the exact failure the washer's frozen 13:35 disconnect would cause
-                #     after the device stops talking). Past the window we defer to REST.
-                # If either timestamp is missing/unparseable we cannot order -> honor the
-                # DISCONNECTED (prior REST-only behavior). Prefer epoch-ms `timestampEvent`;
-                # fall back to ISO `instantTime` when absent OR explicitly null.
-                disconnect_ts = parse_cloud_timestamp(lce.get("timestampEvent"))
-                if disconnect_ts is None:
-                    disconnect_ts = parse_cloud_timestamp(lce.get("instantTime"))
-                realtime_ts = self._last_realtime_ts
-                realtime_newer = (
-                    realtime_ts is not None
-                    and disconnect_ts is not None
-                    and realtime_ts > disconnect_ts
-                )
-                realtime_fresh = self._last_realtime_local is not None and (
-                    monotonic() - self._last_realtime_local
-                    < self._REALTIME_LIVENESS_TTL
-                )
-                # Newer-than-disconnect AND still fresh -> trust realtime; else offline.
-                self._connection = realtime_newer and realtime_fresh
-        # `available` UNIVERSAL (even for types without a per-type layer, e.g. AC):
-        # connectivity is first-class as in the app. The per-type layer re-sets it (same value).
-        self._attributes["available"] = self._connection
+                self._attributes["available"] = self._connection
         if self.appliance_type in self._FOLLOWED_TYPES:
             # Before the derivation, so the name of this read already sees it.
             self._watch_cycle(activity)
@@ -1593,6 +1822,9 @@ class HonAppliance:
         """
         if self._extra:
             self._attributes = self._extra.attributes(self._attributes)
+        if self._casa_wd_statistics_supported():
+            with self._casa_wd_state_lock:
+                self._attributes["available"] = self._casa_wd_online
 
     def statistics_due(self) -> bool:
         """Whether the poll should read the statistics now (B7-1): never read yet,
@@ -1615,7 +1847,7 @@ class HonAppliance:
             receipts: dict[str, Any] = {}
             previous = self._casa_wd_receipt_snapshot
             try:
-                self._statistics = await self._read_statistics(receipts)
+                answer = await self._read_statistics(receipts)
             except Exception:
                 # The native caller still sees this exception. If the preceding
                 # statistics generation is untouched, indicate that its statistics
@@ -1629,20 +1861,20 @@ class HonAppliance:
                     }
                     self._casa_wd_receipt_snapshot = (self._statistics, retained)
                 raise
+            statistics = dict(answer) if isinstance(answer, dict) else {}
+            # During (or after a failure of) the maintenance read, keep the last
+            # verified maintenance fields visible. Build before publication so a
+            # realtime snapshot never sees an intermediate stats-only generation.
+            if isinstance(answer, dict) and self._maintenance_kept:
+                held = dict(self._maintenance_kept)
+                answer = answer | held
+                receipts = {key: value for key, value in receipts.items() if key not in held}
+                receipts.update(_casa_wd_retained_receipts(self._casa_wd_maintenance_receipts))
+            self._statistics = answer
             self._casa_wd_receipt_snapshot = (self._statistics, receipts)
-            statistics = dict(self._statistics) if isinstance(self._statistics, dict) else {}
             maintenance_receipts: dict[str, Any] = {}
             maintenance = await self._read_maintenance(maintenance_receipts)
-            # Other poll reads can overlap. Use the actual currently held statistics
-            # half (not an earlier read's evidence); maintenance overwrites every
-            # returned key, even if its own receipt is unknown.
-            target, current = self._casa_wd_receipt_snapshot
-            evidence = {
-                key: value for key, value in current.items() if key not in maintenance
-            } if target is self._statistics else {}
-            evidence.update(maintenance_receipts)
-            self._statistics |= maintenance
-            self._casa_wd_receipt_snapshot = (self._statistics, evidence)
+            self._casa_wd_merge_maintenance(maintenance, maintenance_receipts)
         else:
             self._statistics = await self._read_statistics()
             statistics = dict(self._statistics) if isinstance(self._statistics, dict) else {}
@@ -1651,13 +1883,25 @@ class HonAppliance:
         if self._cycle_log is not None:
             self._log_statistics(self._cycle_log, statistics, maintenance)
 
+    def _casa_wd_merge_maintenance(
+        self, maintenance: dict[str, Any], receipts: Mapping[str, Any]
+    ) -> None:
+        # Use the actual currently held statistics generation if reads overlap.
+        target, current = self._casa_wd_receipt_snapshot
+        evidence = {
+            key: value for key, value in current.items() if key not in maintenance
+        } if target is self._statistics else {}
+        evidence.update(receipts)
+        # Copy on write: MQTT must not read a partly merged published generation.
+        self._statistics = self._statistics | maintenance
+        self._casa_wd_receipt_snapshot = (self._statistics, evidence)
+
     async def _read_maintenance(
         self, receipts: Optional[dict[str, Any]] = None
     ) -> dict[str, Any]:
         """The `/maintenance-cycle` payload to merge over the statistics.
 
-        An answer that is an error body (`_maintenance_error`: seen at alternate polls
-        with no cleaning map, dump of 2026-11-11) is discarded: the last good answer is
+        An answer that is an error body (`_maintenance_error`) is discarded: the last good answer is
         handed back ({} before one), so the cleaning counters stay and the error keys
         never enter the statistics; `statistics_source` says `maintenance_rejected` and
         the cycle log gets a row. A good answer clears that.
@@ -1697,6 +1941,10 @@ class HonAppliance:
                     receipts.update(kept)
             elif receipts is not None:
                 receipts.update(_casa_wd_retained_receipts(self._casa_wd_maintenance_receipts))
+            return dict(self._maintenance_kept)
+        if receipts is not None and read <= self._maintenance_applied:
+            # An old rejected response must not relabel a newer successful read.
+            receipts.update(_casa_wd_retained_receipts(self._casa_wd_maintenance_receipts))
             return dict(self._maintenance_kept)
         _LOGGER.debug(
             "Maintenance answered an error body for %s (%s): kept the last",
@@ -1744,6 +1992,26 @@ class HonAppliance:
         except Exception:  # noqa: BLE001 - the log must never cost the poll
             _LOGGER.debug("Cycle log failed", exc_info=True)
 
+    def _casa_wd_accept_v1(self, answer, receipts):
+        """Keep verified last-good data across malformed/error v1 responses."""
+        accepted = self._casa_wd_accepted_receipts(answer, "statistics_v1")
+        if STATISTICS_KEYS.intersection(accepted):
+            self._casa_wd_v1_kept = deepcopy(answer)
+            self._casa_wd_v1_receipts = accepted
+            self._statistics_source.pop("rejected", None)
+            receipts.update(accepted)
+            return answer
+        rejection = "shape" if answer else "empty"
+        if isinstance(answer, Mapping) and _maintenance_error(answer) is not None:
+            rejection = "error"
+        self._statistics_source["rejected"] = rejection
+        self._log_rejected(rejection)
+        if self._casa_wd_v1_kept:
+            receipts.update(_casa_wd_retained_receipts(self._casa_wd_v1_receipts))
+            return deepcopy(self._casa_wd_v1_kept)
+        receipts.update(_casa_wd_retained_receipts(self._casa_wd_v2_receipts))
+        return deepcopy(self._statistics_kept)
+
     async def _read_statistics(
         self, receipts: Optional[dict[str, Any]] = None
     ) -> dict[str, Any]:
@@ -1754,8 +2022,7 @@ class HonAppliance:
         back to v1 for good (`_statistics_v1_only`) and is named in
         `statistics_source` (`empty`, `shape`, or the error's class name). A map that
         carries `errorMessage` or `errorType` with a value is an error body the cloud
-        answered as a 200 (seen mixed with stale statistics at alternate polls, dump of
-        2026-11-08): it is discarded, the last v2 answer taken is handed back ({} before
+        answered as a 200 (possibly mixed with stale statistics): it is discarded, the last v2 answer taken is handed back ({} before
         one), the version stays v2, `statistics_source` says `rejected` and the cycle
         log gets a row. Checked before the shape. A shaped answer whose
         `programsCounter` is lower than the last one taken is discarded the same way,
@@ -1770,11 +2037,17 @@ class HonAppliance:
             fallback = None
             try:
                 answer = await read_v2(self)
-            except Exception as error:  # noqa: BLE001 - any failure means v1
+            except Exception as error:  # noqa: BLE001 - generic incompatibility falls back
+                if receipts is not None and _casa_wd_statistics_transport_failure(error):
+                    # In particular, do not issue a v1 request after HTTP 429 or
+                    # permanently disable v2 because of a temporary transport error.
+                    raise
                 fallback = type(error).__name__
             else:
                 if isinstance(answer, dict) and answer:
                     rejected = _statistics_error(answer)
+                    if receipts is not None and _maintenance_error(answer) is not None:
+                        rejected = rejected or "error"
                     if rejected is not None:
                         _LOGGER.debug(
                             "Statistics v2 answered an error body for %s (%s): kept the last",
@@ -1823,19 +2096,18 @@ class HonAppliance:
             self._statistics_source = {"version": "v1", "fallback": fallback}
             answer = await self.api.load_statistics(self)
             if receipts is not None:
-                receipts.update(self._casa_wd_accepted_receipts(answer, "statistics_v1"))
+                return self._casa_wd_accept_v1(answer, receipts)
             return answer
         if self._statistics_source is None or self._statistics_source.get("version") != "v1":
             self._statistics_source = {"version": "v1", "fallback": None}
         answer = await self.api.load_statistics(self)
         if receipts is not None:
-            receipts.update(self._casa_wd_accepted_receipts(answer, "statistics_v1"))
+            return self._casa_wd_accept_v1(answer, receipts)
         return answer
 
     def _statistics_stale(self, answer: Mapping[str, Any]) -> bool:
         """Whether a v2 answer is an older version of the statistics held: both carry a
-        `programsCounter` that reads as a whole number and the answer's is lower (dump
-        of 2026-11-11, see `STALE_STATISTICS_LIMIT`). A counter absent or unreadable on
+        `programsCounter` that reads as a whole number and the answer's is lower (see `STALE_STATISTICS_LIMIT`). A counter absent or unreadable on
         either side is not compared. The `STALE_STATISTICS_LIMIT`th such answer in a row
         is not stale: the caller takes it, and it is the base from then on."""
         counter = _as_int(answer.get("programsCounter"))

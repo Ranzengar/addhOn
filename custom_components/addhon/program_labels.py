@@ -24,7 +24,7 @@ DESIGN NOTES:
   lookup returns None and the caller keeps the raw code. A cosmetic feature must never
   degrade the ability to run a program.
 * A favourite/downloaded program appears in the schema under the name the user gave it
-  in the app ("Ariel Fresh Clean"), which is already readable and has no catalog key.
+  in the app, which is already readable and has no catalog key.
   Uppercasing it yields no match, the lookup returns None, and the name survives
   untouched -- exactly the required behaviour, with no special case.
 """
@@ -56,8 +56,7 @@ _LOGGER = logging.getLogger(__name__)
 # appliance type -> catalog namespaces to try, in order.
 #
 # The mapping is NOT the identity: the washer and the washer-dryer share one namespace,
-# `WM_WD` -- verified on a real WM (a plain washing machine reports
-# `programName: "PROGRAMS.WM_WD.HQD_SMART"`, diagnostics/live-2026-06-22/device-WM.json).
+# `WM_WD` -- washer program codes can use this shared namespace.
 # The fridge family gets two candidates because the catalog splits fridge and freezer
 # programs across `REF` and `FRE`.
 #
@@ -223,7 +222,7 @@ async def async_load(hass: Any, language: str | None = None) -> ProgramLabels:
     try:
         cached = await store.async_load()
     except Exception as err:  # noqa: BLE001 - a corrupt store must not fail a setup
-        _LOGGER.debug("ProgramLabels debug: cache unreadable (%s); ignoring", err)
+        _LOGGER.debug("ProgramLabels debug: cache unreadable (%s); ignoring", type(err).__name__)
         cached = None
 
     # A cache in hand turns this into a freshness check, so it gets the short budget.
@@ -241,7 +240,7 @@ async def async_load(hass: Any, language: str | None = None) -> ProgramLabels:
                     "ProgramLabels debug: cached catalog '%s' is current (version %s); "
                     "skipping the download",
                     code,
-                    version,
+                    version if isinstance(version, str) and version.isdigit() and len(version) <= 10 else "unknown",
                 )
                 return ProgramLabels(known)
             url = catalog_url(config)
@@ -254,11 +253,10 @@ async def async_load(hass: Any, language: str | None = None) -> ProgramLabels:
             # The load-bearing branch: the option list stays exactly what it was on the
             # previous run instead of reverting to raw codes under the user's automations.
             _LOGGER.debug(
-                "ProgramLabels debug: refresh of catalog '%s' failed (%s: %s); "
+                "ProgramLabels debug: refresh of catalog '%s' failed (%s); "
                 "keeping the cached one",
                 code,
                 type(err).__name__,
-                err,
             )
             return ProgramLabels(known)
         # WARNING, not debug. This runs AFTER the coordinator's first refresh has already
@@ -268,11 +266,10 @@ async def async_load(hass: Any, language: str | None = None) -> ProgramLabels:
         # made this feature dead-on-arrival for every user while the suite stayed green:
         # a degradation nobody can observe is one nobody will ever report.
         _LOGGER.warning(
-            "Program-name catalog '%s' unavailable (%s: %s); programs will show their "
+            "Program-name catalog '%s' unavailable (%s); programs will show their "
             "raw hOn code (e.g. 'hqd_autoclean'). The integration is otherwise unaffected.",
             code,
             type(err).__name__,
-            err,
         )
         return EMPTY
 
@@ -284,11 +281,10 @@ async def async_load(hass: Any, language: str | None = None) -> ProgramLabels:
         await store.async_save({"language": code, "version": version, "catalog": catalog})
     except Exception as err:  # noqa: BLE001 - a failed save must not drop a good catalog
         _LOGGER.debug(
-            "ProgramLabels debug: could not persist catalog '%s' (%s: %s); "
+            "ProgramLabels debug: could not persist catalog '%s' (%s); "
             "using it for this run only",
             code,
             type(err).__name__,
-            err,
         )
     labels = ProgramLabels(catalog)
     _LOGGER.debug(

@@ -217,7 +217,7 @@ class MfaResumeTest(unittest.TestCase):
         auth = self._auth([
             _verify_remoting(True),  # verifyEmailOTP -> ok
             FakeResp(text=""),  # finish VF postback
-            FakeResp(text="...oauth/done#access_token=AAA&refresh_token=r%2Fb&id_token=CCC&..."),
+            FakeResp(text="href='hon://mobilesdk/detect/oauth/done#access_token=AAA&refresh_token=r%2Fb&id_token=CCC'"),
             FakeResp(json={"cognitoUser": {"Token": "COG"}}),  # _api_auth
         ])
         asyncio.run(auth.submit_mfa_code(self._context(), "12345"))
@@ -235,8 +235,8 @@ class MfaResumeTest(unittest.TestCase):
                     FakeResp(text=""),
                     FakeResp(
                         text=(
-                            "...oauth/done#access_token=AAA"
-                            "&refresh_token=BBB&id_token=CCC&..."
+                            "href='hon://mobilesdk/detect/oauth/done#access_token=AAA"
+                            "&refresh_token=BBB&id_token=CCC'"
                         )
                     ),
                     FakeResp(json={"cognitoUser": {"Token": "COG"}}),
@@ -278,12 +278,32 @@ class MfaResumeTest(unittest.TestCase):
             _verify_remoting(True),
             FakeResp(text=""),
             FakeResp(text="var x='id_token=STALE&access_token=STALE&refresh_token=STALE&';"
-                          " url = 'hon://x/oauth/done#access_token=REAL&refresh_token=RB&id_token=RID' "),
+                          " url = 'hon://mobilesdk/detect/oauth/done#access_token=REAL&refresh_token=RB&id_token=RID' "),
             FakeResp(json={"cognitoUser": {"Token": "COG"}}),
         ])
         asyncio.run(auth.submit_mfa_code(self._context(), "12345"))
         self.assertEqual("REAL", auth.access_token)
         self.assertEqual("RID", auth.id_token)
+
+    def test_submit_fails_closed_without_a_trusted_callback(self) -> None:
+        stale = "var x='&access_token=STALE&refresh_token=RB&id_token=RID&';"
+        for page in (
+            stale,
+            stale + "href='hon://other.invalid/detect/oauth/done#access_token=AAA&refresh_token=BBB&id_token=CCC'",
+            stale + "href='https://example.invalid/oauth/done#access_token=AAA&refresh_token=BBB&id_token=CCC'",
+            "...oauth/done#access_token=AAA&refresh_token=BBB&id_token=CCC&...",
+            "href='hon://mobilesdk/detect/oauth/done#access_token=AAA&access_token=BBB&refresh_token=RB&id_token=RID'",
+            "href='hon://mobilesdk/detect/oauth/done#access_token=&refresh_token=RB&id_token=RID'",
+            "href='hon://mobilesdk/detect/oauth/done#other=x?access_token=STALE&refresh_token=RB&id_token=RID'",
+        ):
+            with self.subTest(page=page):
+                session = FakeSession([_verify_remoting(True), FakeResp(text=""), FakeResp(text=page)])
+                auth = HonAuth(session, "user@x.it", "pw", HonDevice())
+                with self.assertRaises(MFATokenAfterVerifyFailed):
+                    asyncio.run(auth.submit_mfa_code(self._context(), "12345"))
+                self.assertEqual(3, len(session.calls))
+                self.assertFalse(auth.access_token)
+                self.assertFalse(auth.id_token)
 
     def test_submit_invalid_code_raises(self) -> None:
         auth = self._auth([_verify_remoting(False)])
@@ -365,7 +385,7 @@ class MfaResumeTest(unittest.TestCase):
 
         auth2 = self._auth([
             _verify_remoting(True), FakeResp(text=""),
-            FakeResp(text="...oauth/done#access_token=A&refresh_token=B&id_token=C&..."),
+            FakeResp(text="href='hon://mobilesdk/detect/oauth/done#access_token=A&refresh_token=B&id_token=C'"),
             FakeResp(json={"cognitoUser": {"Token": "COG"}}),
         ])
         asyncio.run(auth2.submit_mfa_code(self._context(), "12345"))
@@ -384,7 +404,7 @@ class MfaNativeChainTest(unittest.TestCase):
         session = FakeSession([
             _verify_remoting(True),  # verifyEmailOTP
             FakeResp(text=""),  # finish VF postback
-            FakeResp(text="...oauth/done#access_token=AAA&refresh_token=RB&id_token=CCC&..."),
+            FakeResp(text="href='hon://mobilesdk/detect/oauth/done#access_token=AAA&refresh_token=RB&id_token=CCC'"),
             FakeResp(json={"cognitoUser": {"Token": "COG"}}),  # _api_auth
             FakeResp(json={"modules": {}}),  # setup() -> load_appliances (0 appliances)
         ])
@@ -557,3 +577,4 @@ class RedactRemotingSummaryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

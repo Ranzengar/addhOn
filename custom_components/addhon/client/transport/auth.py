@@ -61,12 +61,11 @@ from .oauth import (
     detect_progressive_otp,
     extract_login_url,
     generate_nonce,
-    is_oauth_done,
-    oauth_done_fragment,
     parse_remoting_result,
 )
-from .tokens import parse_token_fragment, renewal_due, token_expiry, tokens_expired
+from .tokens import OAuthTokens, parse_token_fragment, renewal_due, token_expiry, tokens_expired
 from .values import API_URL
+from .security import TransportPolicyError, guarded_request, require_origin, is_oauth_callback, bounded_json_text
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -86,6 +85,45 @@ _FWUID_RE = re.compile(r'"fwuid":"(?P<fwuid>.*?)","loaded":(?P<loaded>\{.*?\})')
 # which the ProgressiveLogin branch legitimately yields.
 _HREF_RE = re.compile(r"""href\s*=\s*["'](?P<target>.+?)["']""")
 _HREF_RE_PROGRESSIVE = re.compile(r"""href\s*=\s*["'](?P<target>.*?)["']""")
+# The final token page can use a JavaScript location assignment/replacement,
+# and an authorize response can emit a quoted href/url. Never infer a callback
+# from arbitrary prose or token-field substrings in markup.
+_CALLBACK_TARGET_RE = re.compile(
+    r"""\b(?:(?:url|href|(?:window\.)?location(?:\.href)?)\s*=\s*|(?:window\.)?location\.(?:replace|assign)\(\s*)(?P<quote>["'])(?P<target>[^\s"'<>]+)(?P=quote)"""
+)
+
+
+def _trusted_callback(page: str, selected_target: str | None = None) -> str | None:
+    """Return an exact registered callback, from the first navigation target or raw URL."""
+    if selected_target is None:
+        candidate = page.strip()
+        if not is_oauth_callback(candidate):
+            match = _CALLBACK_TARGET_RE.search(page)
+            candidate = match["target"] if match else ""
+    else:
+        candidate = selected_target
+    if any(c.isspace() or c in "\"'<>" for c in candidate):
+        return None
+    return candidate if is_oauth_callback(candidate) else None
+
+
+def _trusted_callback_tokens(callback: str | None) -> OAuthTokens:
+    """Validate complete, unambiguous exact fragment fields before accepting tokens."""
+    if not is_oauth_callback(callback):
+        return OAuthTokens()
+    fields: dict[str, str] = {}
+    required = ("access_token", "refresh_token", "id_token")
+    for field in urlsplit(callback).fragment.split("&"):
+        key, _, value = field.partition("=")
+        if key not in required:
+            continue
+        if key in fields or not value or any(c.isspace() or c in "#?\"'<>" for c in value):
+            return OAuthTokens()
+        fields[key] = value
+    if len(fields) != len(required):
+        return OAuthTokens()
+    tokens = parse_token_fragment("&".join(f"{key}={value}" for key, value in fields.items()))
+    return tokens if tokens.complete and tokens.access_token and tokens.refresh_token and tokens.id_token else OAuthTokens()
 
 
 class NativeAuthError(Exception):
@@ -339,24 +377,19 @@ class HonAuth:
         self._phase("introduce")
         url = build_authorize_url(generate_nonce())
         started = self._diagnostic_request("introduce", "GET", "authorize")
-        async with self._session.get(url, headers=self._ua()) as resp:
+        async with guarded_request(self._session, "GET", url, origin=AUTH_API, follow_get=True, allow_callback=True, headers=self._ua()) as resp:
             text = await resp.text()
             self._diagnostic_response("introduce", resp, text, started)
             self._diagnostic_page("introduce", url, text)
             self._expires = datetime.now(timezone.utc)
             login_url = extract_login_url(text)
-            if login_url is None:
-                if is_oauth_done(text):
-                    # SSO fast-path: the authorize page already carried the token
-                    # fragment. Parse from the real `oauth/done#` marker (not the whole
-                    # page) so a stray earlier `*_token=` elsewhere cannot be first-
-                    # matched; parse_token_fragment then reads the last field with no
-                    # trailing '&' (RFC 6749 sec4.2.2). Require .complete before
-                    # committing, mirroring _resume_tokens_after_2fa.
-                    t = parse_token_fragment(oauth_done_fragment(text) or text)
-                    self._diagnostic_tokens(
-                        "introduce", oauth_done_fragment(text) or text
-                    )
+            if login_url is None or is_oauth_callback(login_url):
+                callback = _trusted_callback(text, login_url)
+                if callback is not None:
+                    # The SSO shortcut accepts only the registered local callback,
+                    # not a fragment marker embedded in unrelated page text.
+                    t = _trusted_callback_tokens(callback)
+                    self._diagnostic_tokens("introduce", callback)
                     if not t.complete:
                         self._phase(
                             "introduce", status=resp.status,
@@ -380,8 +413,8 @@ class HonAuth:
         started = self._diagnostic_request(
             "redirects", "GET", "manual_redirect"
         )
-        async with self._session.get(
-            absolutize(url), allow_redirects=False, headers=self._ua()
+        async with guarded_request(
+            self._session, "GET", absolutize(url), origin=AUTH_API, manual=True, headers=self._ua()
         ) as resp:
             self._diagnostic_response("redirects", resp, b"", started)
             return resp.headers.get("Location", "") or url
@@ -406,8 +439,8 @@ class HonAuth:
         started = self._diagnostic_request(
             "login_page", "GET", classify_endpoint(login_url)
         )
-        async with self._session.get(
-            URL(login_url, encoded=True), headers=self._ua()
+        async with guarded_request(
+            self._session, "GET", URL(login_url, encoded=True), origin=AUTH_API, follow_get=True, headers=self._ua()
         ) as resp:
             text = await resp.text()
             self._diagnostic_response("login_page", resp, text, started)
@@ -417,7 +450,7 @@ class HonAuth:
                 self._phase("login_page", status=resp.status, fwuid=False)
                 raise NativeAuthError(f"login page: no fwuid (status {resp.status})")
             self._fw_uid, loaded_str = match[0]
-            self._loaded = json.loads(loaded_str)
+            self._loaded = bounded_json_text(loaded_str)
             self._page_url = login_url.replace(AUTH_API, "")
         self._phase("login_page", status=resp.status, fwuid=True)
 
@@ -430,8 +463,8 @@ class HonAuth:
             "login_submit", "POST", "aura_login"
         )
         self._auth_trace.payload("login_submit", "aura_login")
-        async with self._session.post(
-            AUTH_API + "/s/sfsites/aura",
+        async with guarded_request(
+            self._session, "POST", AUTH_API + "/s/sfsites/aura", origin=AUTH_API,
             headers=self._ua({"Content-Type": "application/x-www-form-urlencoded"}),
             data=body,
             params=params,
@@ -458,7 +491,7 @@ class HonAuth:
             "post_login", "GET", "post_login"
         )
         post_login_url = absolutize(url)
-        async with self._session.get(post_login_url, headers=self._ua()) as resp:
+        async with guarded_request(self._session, "GET", post_login_url, origin=AUTH_API, follow_get=True, headers=self._ua()) as resp:
             if resp.status != 200:
                 self._diagnostic_response("post_login", resp, b"", started)
                 self._phase("get_token", status=resp.status)
@@ -484,7 +517,7 @@ class HonAuth:
             started = self._diagnostic_request(
                 "progressive_page", "GET", "progressive_login"
             )
-            async with self._session.get(absolutize(href[0]), headers=self._ua()) as resp:
+            async with guarded_request(self._session, "GET", absolutize(href[0]), origin=AUTH_API, follow_get=True, headers=self._ua()) as resp:
                 if resp.status != 200:
                     self._diagnostic_response(
                         "progressive_page", resp, b"", started
@@ -524,12 +557,21 @@ class HonAuth:
                     "progressive_page", prog_url, prog_text, prog_summaries
                 )
                 raise NativeAuthError("progressive: no href")
+        if is_oauth_callback(href[0]):
+            tokens = _trusted_callback_tokens(_trusted_callback("", href[0]))
+            if not tokens.complete:
+                raise NativeAuthError("token page: incomplete callback tokens")
+            self.access_token = tokens.access_token
+            self.refresh_token = tokens.refresh_token
+            self.id_token = tokens.id_token
+            self._remember_expiry()
+            return
         token_url = absolutize(href[0])
         self._phase("get_token", status=200, href=True)
         started = self._diagnostic_request(
             "token_response", "GET", classify_endpoint(token_url)
         )
-        async with self._session.get(token_url, headers=self._ua()) as resp:
+        async with guarded_request(self._session, "GET", token_url, origin=AUTH_API, follow_get=True, allow_callback=True, headers=self._ua()) as resp:
             if resp.status != 200:
                 self._diagnostic_response(
                     "token_response", resp, b"", started
@@ -542,8 +584,9 @@ class HonAuth:
             token_summaries = self._diagnostic_page(
                 "token_response", token_url, token_text
             )
-            self._diagnostic_tokens("token_response", token_text)
-            tokens = parse_token_fragment(token_text)
+            callback = _trusted_callback(token_text, extract_login_url(token_text))
+            self._diagnostic_tokens("token_response", callback or "")
+            tokens = _trusted_callback_tokens(callback)
         if not tokens.complete:
             # The page that should carry the OAuth hand-off did not. Say WHAT it carried
             # instead: a set/change-password form or a consent wall is an account step
@@ -576,8 +619,8 @@ class HonAuth:
         )
         started = self._diagnostic_request("api_auth", "POST", "api_auth")
         self._auth_trace.payload("api_auth", "api_auth")
-        async with self._session.post(
-            f"{API_URL}/auth/v1/login",
+        async with guarded_request(
+            self._session, "POST", f"{API_URL}/auth/v1/login", origin=API_URL,
             headers=self._ua({"id-token": self.id_token}),
             json=device_payload,
         ) as resp:
@@ -660,13 +703,19 @@ class HonAuth:
     # -- Two-factor (email OTP) resume -----------------------------------------
     # These run on the SAME aiohttp session that hit the challenge (its cookies bind
     # the Salesforce verification), so they MUST be called on the connection whose
-    # authenticate() raised MFAChallengeRequired. Validated live 2026-06-25.
+    # authenticate() raised MFAChallengeRequired.
 
     async def _mfa_remoting(
         self, context: MfaContext, descriptor: dict, data: list, tid: int, phase: str
     ) -> dict:
         """One Salesforce JS-Remoting call (POST /apexremote), returns the result entry."""
         self._phase(phase)
+        # Context is opaque to HA but still derived from remote HTML.
+        require_origin(context.host, AUTH_API)
+        if context.host != AUTH_API:
+            raise TransportPolicyError("hOn invalid MFA origin")
+        require_origin(context.referer, AUTH_API)
+        require_origin(context.vf_action, AUTH_API)
         payload = build_remoting_payload(context.vid, descriptor, data, tid)
         headers = self._ua(
             {
@@ -679,8 +728,8 @@ class HonAuth:
             phase, "POST", "mfa_remoting"
         )
         self._auth_trace.payload(phase, "mfa_remoting")
-        async with self._session.post(
-            context.host + APEXREMOTE_PATH, json=payload, headers=headers
+        async with guarded_request(
+            self._session, "POST", context.host + APEXREMOTE_PATH, origin=AUTH_API, json=payload, headers=headers
         ) as resp:
             status = resp.status
             text = await resp.text()
@@ -729,8 +778,8 @@ class HonAuth:
             "mfa_finish", "POST", "progressive_login"
         )
         self._auth_trace.payload("mfa_finish", "mfa_finish")
-        async with self._session.post(
-            context.vf_action,
+        async with guarded_request(
+            self._session, "POST", context.vf_action, origin=AUTH_API, follow_post_get=True,
             data=build_finish_body(context),
             headers=self._ua(
                 {
@@ -750,34 +799,30 @@ class HonAuth:
     async def _resume_tokens_after_2fa(self) -> None:
         """Re-run authorize on the now-verified session and extract the tokens.
 
-        Post-2FA the authorize redirect carries the tokens. `extract_login_url` matches
-        the `hon://...oauth/done#access_token=...` URL before `is_oauth_done` would, so
-        we parse the tokens from whichever the page yields (with a trailing '&' so the
-        last fragment field is captured)."""
+        Only the exact registered local callback may carry tokens. An arbitrary
+        substring elsewhere on the authorize page is never a token source."""
         self._phase("resume_token")
         url = build_authorize_url(generate_nonce())
         started = self._diagnostic_request(
             "resume_token", "GET", "authorize"
         )
-        async with self._session.get(url, headers=self._ua()) as resp:
+        async with guarded_request(self._session, "GET", url, origin=AUTH_API, follow_get=True, allow_callback=True, headers=self._ua()) as resp:
             text = await resp.text()
             self._diagnostic_response("resume_token", resp, text, started)
             self._diagnostic_page("resume_token", url, text)
-        self._expires = datetime.now(timezone.utc)
-        # Extract the done-URL FIRST and parse only it (mirrors the live-validated probe).
-        # Parsing the whole page first would let a stray `*_token=...&` substring elsewhere
-        # on the page (inline JS, echoed state) be captured instead of the real token.
-        # parse_token_fragment reads the last field with no trailing '&' (RFC 6749).
-        done_url = extract_login_url(text)
-        if done_url and "access_token" in done_url:
-            token_source = done_url
-        else:
-            token_source = text
-        self._diagnostic_tokens("resume_token", token_source)
-        tokens = parse_token_fragment(token_source)
+        # A redirect Location is presented by guarded_request as a synthetic href.
+        # The authorize page can also emit its own first navigation target. When
+        # that target is invalid, do not fall back to arbitrary page content.
+        done_url = _trusted_callback(text, extract_login_url(text))
+        if done_url is None:
+            self._phase("resume_token", done_url=bool(done_url), tokens_complete=False)
+            raise MFATokenAfterVerifyFailed("mfa: token retrieval failed after verification")
+        self._diagnostic_tokens("resume_token", done_url)
+        tokens = _trusted_callback_tokens(done_url)
         if not tokens.complete:
             self._phase("resume_token", done_url=bool(done_url), tokens_complete=False)
             raise MFATokenAfterVerifyFailed("mfa: token retrieval failed after verification")
+        self._expires = datetime.now(timezone.utc)
         self.access_token = tokens.access_token
         self.refresh_token = tokens.refresh_token
         self.id_token = tokens.id_token
@@ -795,13 +840,14 @@ class HonAuth:
             "refresh", "POST", "token_refresh"
         )
         self._auth_trace.payload("refresh", "token_refresh")
-        async with self._session.post(
+        async with guarded_request(
+            self._session, "POST",
             # Send the refresh_token in the FORM BODY (data=), not the query string
             # (params=). With params= it lands in the request URL, where it leaks into
             # proxy/access logs and aiohttp exception reprs (request_info.real_url). The
             # OAuth2 token endpoint expects application/x-www-form-urlencoded; Salesforce
             # accepts both, and a dict passed as data= is form-encoded into the body.
-            f"{AUTH_API}/services/oauth2/token", data=params, headers=self._ua()
+            f"{AUTH_API}/services/oauth2/token", origin=AUTH_API, data=params, headers=self._ua()
         ) as resp:
             if resp.status >= 400:
                 self._diagnostic_response("refresh", resp, b"", started)

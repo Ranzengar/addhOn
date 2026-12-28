@@ -61,7 +61,8 @@ def _install_stubs() -> None:
 
 _install_stubs()
 
-from custom_components.addhon.client.transport import oauth as o  # noqa: E402
+from custom_components.addhon.client.transport import oauth as o
+from custom_components.addhon.client.transport.security import TransportPolicyError  # noqa: E402
 from custom_components.addhon.client.transport.tokens import (  # noqa: E402
     parse_token_fragment,
 )
@@ -226,17 +227,12 @@ class OAuthPiecesTest(unittest.TestCase):
         self.assertEqual(o.absolutize("apex/x"), f"{AUTH_API}/apex/x")
         # same-host absolute: returned verbatim (old concat double-hosted it)
         self.assertEqual(o.absolutize(f"{AUTH_API}/abs/tok"), f"{AUTH_API}/abs/tok")
-        # custom-scheme redirect preserved verbatim (non-http -> not pinned)
-        self.assertEqual(
-            o.absolutize("hon://mobilesdk/detect/oauth/done#access_token=AAA"),
-            "hon://mobilesdk/detect/oauth/done#access_token=AAA",
-        )
+        # Callback URI is not an HTTP navigation destination.
+        with self.assertRaises(TransportPolicyError):
+            o.absolutize("hon://mobilesdk/detect/oauth/done#access_token=AAA")
 
-    def test_absolutize_pins_off_host_to_auth_host(self) -> None:
-        # sec12 SSRF invariant: the login flow never legitimately leaves the auth host,
-        # so every off-host http(s)/ws/wss/tcp result is re-pinned (check is on the
-        # RESOLVED host, so whitespace / control-char / protocol-relative / empty-
-        # authority bypasses cannot slip the token fetch off-host).
+    def test_absolutize_rejects_off_host(self) -> None:
+        # Security baseline: reject, rather than rewriting, off-origin links.
         for href in ("//evil.com/x", " //evil.com/x", "\t//evil.com/x",
                      "/\t/evil.com/x", "\\\\evil.com/x", "https://evil.com/x",
                      "https://other.salesforce.com/apex/x", "//evil.com:8080/x",
@@ -244,10 +240,8 @@ class OAuthPiecesTest(unittest.TestCase):
                      "http:///evil.com/steal", "http:////evil.com/x", "https:///evil.com/x",
                      "http://@evil.com/x", "https://account2.hon-smarthome.com@evil.com/x",
                      "ws://evil.com/x", "wss://evil.com/x", "tcp://evil.com/x"):
-            with self.subTest(href=href):
-                self.assertEqual(urlsplit(o.absolutize(href)).netloc, _AUTH_HOST)
-        # the canonical protocol-relative case demotes the host to a path segment
-        self.assertEqual(o.absolutize("//evil.com/x"), f"{AUTH_API}/evil.com/x")
+            with self.subTest(href=href), self.assertRaises(TransportPolicyError):
+                o.absolutize(href)
 
     def test_login_payload_matches_spec(self) -> None:
         cases = [

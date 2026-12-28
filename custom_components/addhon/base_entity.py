@@ -205,6 +205,8 @@ class HonBaseEntity(CoordinatorEntity):
         # every other attribute read: a raw `.get(...)` + bool() would report a
         # disconnected device as available if `available` ever arrived wrapped in a
         # HonAttribute (an object is always truthy) or as a "false"/"0" string.
+        if "casa_wd_appliance_online" in self._appliance_data:
+            return self._appliance_data["casa_wd_appliance_online"] is True
         available = self._get_attr("available", True)
         if isinstance(available, str):
             available = available.strip().lower() not in ("false", "0", "no", "off", "")

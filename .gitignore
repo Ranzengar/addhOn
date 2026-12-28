@@ -50,3 +50,23 @@ __pycache__/
 /coverage.xml
 /htmlcov/
 /.venv/
+
+# Never commit local HA user data or generated release artifacts.
+/.storage/
+/secrets.yaml
+/configuration.yaml
+/automations.yaml
+*.db
+*.db-shm
+*.db-wal
+*.tar
+*.tar.gz
+*.env
+.env
+/backup/
+/backups/
+/private_QA/
+/rollback_v025/
+/dist/
+/security-*.json
+/Casa_DESIGN_SYSTEM.md

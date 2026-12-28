@@ -147,6 +147,35 @@ class TestOfflineStatisticIntegration(unittest.TestCase):
             self.assertEqual(retained[key], refreshed[key])
         self.assertNotIn('SYNTHETIC-PRIVATE', repr(refreshed))
 
+    def test_verified_projection_is_authoritative_even_when_empty(self):
+        self.offline()
+        self.h.data["statistics"] = {
+            "programsCounter": 999, "errorMessage": "SYNTHETIC",
+            "drawerCleaning": {"count": 999},
+        }
+        self.h.data["casa_wd_verified_statistics"] = {}
+        self.assertFalse(self.stat["programsCounter"].available)
+        self.assertIsNone(self.stat["drawerCleaning"].native_value)
+        self.h.data["casa_wd_verified_statistics"] = {"drawerCleaning": {"count": 0}}
+        self.h.data[_RECEIPTS] = {"drawerCleaning": _receipt(source="maintenance")}
+        self.assertFalse(self.stat["programsCounter"].available)
+        self.assertEqual(self.stat["drawerCleaning"].native_value, 0)
+        self.assertEqual(self.stat["drawerCleaning"].extra_state_attributes["data_status"], "cloud_receipt_known")
+        self.h.data["attributes"]["available"] = True
+        self.h.data["casa_wd_appliance_online"] = False
+        self.assertIs(self.stat["drawerCleaning"].extra_state_attributes["appliance_online"], False)
+        self.h.data["casa_wd_appliance_online"] = None
+        self.assertIsNone(self.stat["drawerCleaning"].extra_state_attributes["appliance_online"])
+
+    def test_legacy_invalid_counts_not_available(self):
+        self.offline()
+        self.h.data["statistics"] = {"programsCounter": 0.5,
+            "drawerCleaning": {"count": -1}, "mostUsedPrograms": [
+                {"programName": "HQD_SMART", "count": 2.5}]}
+        for field in ("programsCounter", "drawerCleaning", "mostUsedPrograms"):
+            self.assertFalse(self.stat[field].available)
+            self.assertIsNone(self.stat[field].native_value)
+
     def test_bad_receipt_cannot_promote_or_reveal_cached_value(self):
         self.offline()
         for receipt in (

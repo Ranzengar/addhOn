@@ -25,6 +25,7 @@ it (`NativeHon`) imports it lazily. The lifecycle INFO noise is governed by
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 import asyncio
 import functools
 import json
@@ -41,8 +42,9 @@ from ..budget import CYCLE_READ, budgeted
 from ..engine.cycle_log import ShadowRow, value_text
 from .device import MOBILE_ID
 from .values import AWS_AUTHORIZER, AWS_ENDPOINT
+from .security import MAX_MQTT_BYTES, TransportPolicyError, bounded_json_text
 from ...command_diagnostics import observe_mqtt_update
-from ...debug_utils import redact_id, redact_identity, redact_topic
+from ...debug_utils import redact_id, redact_topic
 from ...error_codes import (
     AWS_TOKEN_FAILED,
     CONNECTION_REFUSED,
@@ -82,8 +84,7 @@ _RECONNECT_AFTER_FAILED_TICKS = 3
 _RECONNECT_BACKOFF_CAP = 60
 # The read of the context a push at the start or the end of a cycle asks for (issue
 # #130, decisions C2/C3): 3 s after the push, then once more 10 s later if the activity
-# does not show the change yet. Live read on mik's air conditioner, 2026-10-25: the
-# activity opened and closed with the shadow, readable 2 s after the change.
+# does not show the change yet. Context activity may lag a shadow update.
 _CYCLE_READ_DELAY = 3  # seconds
 _CYCLE_READ_RETRY = 10  # seconds
 
@@ -103,7 +104,7 @@ def _note_push(log: Any, rows: list, unseeded: list, payload: dict) -> None:
             unseeded=unseeded,
         )
     except Exception:  # noqa: BLE001 - diagnostics only
-        _LOGGER.debug("MQTT: cycle log failed", exc_info=True)
+        _LOGGER.debug("MQTT: cycle log failed")
 
 
 def _utc_now() -> str:
@@ -506,7 +507,7 @@ class NativeMqttClient:
         return False
 
     def _on_link_stopped(self, data: "mqtt5.LifecycleStoppedData") -> None:
-        _LOGGER.info("Lifecycle Stopped: %s", data)
+        _LOGGER.info("Lifecycle Stopped")
 
     def _on_link_up(
         self, data: "mqtt5.LifecycleConnectSuccessData", generation: int
@@ -514,12 +515,12 @@ class NativeMqttClient:
         if self._is_stale_generation(generation):
             return
         self._connection = True
-        _LOGGER.info("Lifecycle Connection Success: %s", data)
+        _LOGGER.info("Lifecycle Connection Success")
 
     def _on_link_connecting(
         self, data: "mqtt5.LifecycleAttemptingConnectData"
     ) -> None:
-        _LOGGER.info("Lifecycle Attempting Connect: %s", data)
+        _LOGGER.info("Lifecycle Attempting Connect")
 
     def _on_link_failed(
         self, data: "mqtt5.LifecycleConnectFailureData", generation: int
@@ -534,7 +535,7 @@ class NativeMqttClient:
         # from an old client clearing it.
         self._subscribed_topics_set = set()
         self._refusals = {}
-        _LOGGER.info("Lifecycle Connection Failure: %s", data)
+        _LOGGER.info("Lifecycle Connection Failure")
         if _refuses_credentials(data):
             # The watchdog rebuilds on its next tick, without the grace left to the
             # auto-reconnect: that one would only present the refused token again.
@@ -551,7 +552,7 @@ class NativeMqttClient:
         # the watchdog must re-establish them after the auto-reconnect. Rebind (atomic).
         self._subscribed_topics_set = set()
         self._refusals = {}
-        _LOGGER.info("Lifecycle Disconnection: %s", data)
+        _LOGGER.info("Lifecycle Disconnection")
 
     def _on_message(self, data: "mqtt5.PublishReceivedData") -> None:
         if not (data and data.publish_packet and data.publish_packet.payload):
@@ -563,10 +564,14 @@ class NativeMqttClient:
         #   1. not decodable / not JSON -> json.loads raises;
         #   2. valid JSON but not an object (e.g. a bare list/scalar) -> the later
         #      payload.get(...) calls would raise AttributeError.
+        raw = data.publish_packet.payload
+        if len(raw) > MAX_MQTT_BYTES:
+            _LOGGER.debug("MQTT: oversized payload discarded")
+            return
         try:
-            payload = json.loads(data.publish_packet.payload.decode())
-        except (ValueError, UnicodeDecodeError) as err:
-            _LOGGER.debug("MQTT: undecodable payload on %s: %s", redact_topic(topic), err)
+            payload = bounded_json_text(raw.decode())
+        except (ValueError, UnicodeDecodeError, TransportPolicyError, RecursionError):
+            _LOGGER.debug("MQTT: undecodable or over-limit payload discarded")
             return
         if not isinstance(payload, dict):
             # Log only the TYPE, not the value: redact_identity masks dict keys but a
@@ -626,7 +631,6 @@ class NativeMqttClient:
                     _LOGGER.warning(
                         "MQTT: handler failed for one appliance on %s",
                         redact_topic(topic),
-                        exc_info=True,
                     )
                 else:
                     applied = True
@@ -634,11 +638,11 @@ class NativeMqttClient:
                 # Nothing changed anywhere: no state update, as before the loop.
                 return
             self._hon.notify()
-            _LOGGER.info("%s - %s", redact_topic(topic), redact_identity(payload))
+            _LOGGER.debug("MQTT update accepted")
         except Exception:
             # Broad on purpose: the body spans transport -> engine -> HA coordinator and
             # may raise arbitrary types; we must never let one reach the awscrt thread.
-            _LOGGER.warning("MQTT: handler failed on %s", redact_topic(topic), exc_info=True)
+            _LOGGER.warning("MQTT: handler failed")
             return
 
     def _apply_push(self, appliance: Any, topic: str, payload: dict) -> None:
@@ -649,85 +653,88 @@ class NativeMqttClient:
             # cloud-stamped payload `timestamp` (skew-free vs lastConnEvent), BEFORE
             # parsing parameters so the liveness is recorded even if a later param is
             # dirty. mark_realtime_seen is positive-only and never raises.
-            appliance.mark_realtime_seen(payload.get("timestamp"))
-            # The cycle's state before this push: a move into or out of a cycle
-            # asks for a read of the context (see `_ask_cycle_read`).
-            mode_before = getattr(appliance, "mach_mode", None)
-            params = appliance.attributes.get("parameters", {})
-            raw_params = payload.get("parameters")
-            if not isinstance(raw_params, list):
-                # The cloud may send parameters as null or a non-list; treat as
-                # empty (dirty data, DEBUG not WARNING) instead of letting it drop
-                # the whole message at the broad except below.
-                if raw_params is not None:
-                    _LOGGER.debug(
-                        "MQTT: appliancestatus parameters not a list (%s), skipping",
-                        type(raw_params).__name__,
-                    )
-                raw_params = []
-            observed_values: dict[str, object] = {}
-            # Every row of this push, for the cycle log of the followed types (issue
-            # #138): held before and after, whether the shield of our own write
-            # refused it, and the keys the shadow does not hold yet.
-            log = getattr(appliance, "cycle_log", None)
-            rows: list[ShadowRow] = []
-            unseeded: list[str] = []
-            for parameter in raw_params:
-                # Skip a single malformed element (e.g. a null in the list) so the
-                # valid parameters in the same batch are still applied (and notify
-                # still fires), instead of dropping the entire message.
-                if not isinstance(parameter, dict):
-                    # Log only the TYPE, never the value (CR#4): a malformed element
-                    # is a raw cloud-controlled scalar; a bare MAC/serial would
-                    # bypass redaction (redact_identity is key-based, a pass-through
-                    # for a scalar). Mirrors the non-object-payload / not-a-list
-                    # branches above. The value is not diagnostically useful anyway.
-                    _LOGGER.debug(
-                        "MQTT: skipping non-dict parameter element: type=%s",
-                        type(parameter).__name__,
-                    )
-                    continue
-                name = parameter.get("parName")
-                if isinstance(name, str) and "parValue" in parameter:
-                    observed_values[name] = parameter["parValue"]
-                # A numbered option slot the catalog maps to a real name: recorded
-                # for the dump only, never translated (as the app).
-                note_slot = getattr(appliance, "note_pushed_option_slot", None)
-                if isinstance(name, str) and callable(note_slot):
-                    note_slot(name)
-                # A parName the shadow does not hold yet is created from the push,
-                # as the app's shadow does (issue #138): the engine builds it
-                # (`adopt_pushed_parameter`), so this module stays clear of
-                # HonAttribute. A double without that method keeps the old way: the
-                # name waits for the next HTTP poll and the cycle log lists it.
-                if name not in params and isinstance(name, str):
-                    adopt = getattr(appliance, "adopt_pushed_parameter", None)
-                    if callable(adopt):
-                        held = adopt(name, parameter)
-                        params[name] = held
-                        if log is not None:
-                            rows.append(ShadowRow(name, None, value_text(held), True, new=True))
+            scope = getattr(appliance, "_casa_wd_statistics_supported", None)
+            state_lock = appliance._casa_wd_state_lock if callable(scope) and scope() else nullcontext()
+            with state_lock:
+                appliance.mark_realtime_seen(payload.get("timestamp"))
+                # The cycle's state before this push: a move into or out of a cycle
+                # asks for a read of the context (see `_ask_cycle_read`).
+                mode_before = getattr(appliance, "mach_mode", None)
+                params = appliance.attributes.get("parameters", {})
+                raw_params = payload.get("parameters")
+                if not isinstance(raw_params, list):
+                    # The cloud may send parameters as null or a non-list; treat as
+                    # empty (dirty data, DEBUG not WARNING) instead of letting it drop
+                    # the whole message at the broad except below.
+                    if raw_params is not None:
+                        _LOGGER.debug(
+                            "MQTT: appliancestatus parameters not a list (%s), skipping",
+                            type(raw_params).__name__,
+                        )
+                    raw_params = []
+                observed_values: dict[str, object] = {}
+                # Every row of this push, for the cycle log of the followed types (issue
+                # #138): held before and after, whether the shield of our own write
+                # refused it, and the keys the shadow does not hold yet.
+                log = getattr(appliance, "cycle_log", None)
+                rows: list[ShadowRow] = []
+                unseeded: list[str] = []
+                for parameter in raw_params:
+                    # Skip a single malformed element (e.g. a null in the list) so the
+                    # valid parameters in the same batch are still applied (and notify
+                    # still fires), instead of dropping the entire message.
+                    if not isinstance(parameter, dict):
+                        # Log only the TYPE, never the value (CR#4): a malformed element
+                        # is a raw cloud-controlled scalar; a bare MAC/serial would
+                        # bypass redaction (redact_identity is key-based, a pass-through
+                        # for a scalar). Mirrors the non-object-payload / not-a-list
+                        # branches above. The value is not diagnostically useful anyway.
+                        _LOGGER.debug(
+                            "MQTT: skipping non-dict parameter element: type=%s",
+                            type(parameter).__name__,
+                        )
                         continue
-                if name in params:
-                    held = params[name]
-                    # `value_text`, never `str()`: a value the cloud sent as null or
-                    # a number makes `HonAttribute.__str__` raise, and the push must
-                    # still apply.
-                    before = value_text(held) if log is not None else None
-                    # False only when the shield refused it; a double answers None.
-                    applied = held.update(parameter) is not False
-                    if log is not None:
-                        rows.append(ShadowRow(
-                            name,
-                            before,
-                            value_text(held) if applied else parameter.get("parNewVal"),
-                            applied,
-                            parameter.get("parOldVal"),
-                        ))
-                elif log is not None and isinstance(name, str):
-                    unseeded.append(name)
-            if log is not None:
-                _note_push(log, rows, unseeded, payload)
+                    name = parameter.get("parName")
+                    if isinstance(name, str) and "parValue" in parameter:
+                        observed_values[name] = parameter["parValue"]
+                    # A numbered option slot the catalog maps to a real name: recorded
+                    # for the dump only, never translated (as the app).
+                    note_slot = getattr(appliance, "note_pushed_option_slot", None)
+                    if isinstance(name, str) and callable(note_slot):
+                        note_slot(name)
+                    # A parName the shadow does not hold yet is created from the push,
+                    # as the app's shadow does (issue #138): the engine builds it
+                    # (`adopt_pushed_parameter`), so this module stays clear of
+                    # HonAttribute. A double without that method keeps the old way: the
+                    # name waits for the next HTTP poll and the cycle log lists it.
+                    if name not in params and isinstance(name, str):
+                        adopt = getattr(appliance, "adopt_pushed_parameter", None)
+                        if callable(adopt):
+                            held = adopt(name, parameter)
+                            params[name] = held
+                            if log is not None:
+                                rows.append(ShadowRow(name, None, value_text(held), True, new=True))
+                            continue
+                    if name in params:
+                        held = params[name]
+                        # `value_text`, never `str()`: a value the cloud sent as null or
+                        # a number makes `HonAttribute.__str__` raise, and the push must
+                        # still apply.
+                        before = value_text(held) if log is not None else None
+                        # False only when the shield refused it; a double answers None.
+                        applied = held.update(parameter) is not False
+                        if log is not None:
+                            rows.append(ShadowRow(
+                                name,
+                                before,
+                                value_text(held) if applied else parameter.get("parNewVal"),
+                                applied,
+                                parameter.get("parOldVal"),
+                            ))
+                    elif log is not None and isinstance(name, str):
+                        unseeded.append(name)
+                if log is not None:
+                    _note_push(log, rows, unseeded, payload)
             appliance.sync_params_to_command("settings")
             # The fields derived from the parameters (programName above all) follow
             # the pushed values now, not at the next poll.
@@ -1131,7 +1138,6 @@ class NativeMqttClient:
                     self._stop_client()
                     _LOGGER.error(
                         "MQTT watchdog stopped after a structural recovery error",
-                        exc_info=True,
                     )
                     return
                 code = code or UNKNOWN

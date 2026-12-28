@@ -7,7 +7,7 @@ The entities are CAPABILITY-GATED: a description is created only if the device
 actually exposes that attribute (present in coordinator.data[id]["attributes"]),
 so no perpetually "unknown" entities show up on models that do not report it
 (e.g. doorLockStatus is not guaranteed on the tumble dryer). All the keys used
-here are direct 0/1 attributes, confirmed live on HW80 (washer) / HD100 (dryer).
+here are direct 0/1 attributes for washer and dryer models.
 """
 from __future__ import annotations
 
@@ -127,7 +127,7 @@ def _maintenance_due(raw) -> bool | None:
     """True when a drum/filter cleaning is due.
 
     `drumCleaning` / `filterCleaning` come from the statistics endpoint as a counter,
-    `{tot, count, remaining, percentage}` (HW80-B14959TU1-S: `{90, 43, 47, 48}`), not as a
+    `{tot, count, remaining, percentage}`, not as a
     0/1 flag, so the default `== "1"` could never turn on. The hOn app writes "maintenance
     needed" at `remaining <= 0` (apk2 decomp.txt:3191560-3191720) and raises its health
     warning at `count >= tot` (@3172170-3172235) -- the same moment, so the second is the
@@ -940,6 +940,8 @@ class HonConnectivityBinarySensor(HonBinarySensor):
     @property
     def is_on(self) -> bool | None:
         # `available` is a bool (from the engine), not a raw "1"/"0": read it directly
+        if "casa_wd_appliance_online" in self._appliance_data:
+            return self._appliance_data["casa_wd_appliance_online"]
         val = self._attributes.get("available")
         return None if val is None else bool(val)
 

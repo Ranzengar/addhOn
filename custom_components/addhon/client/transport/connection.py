@@ -21,6 +21,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from functools import partial
 from typing import Any
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -34,7 +35,9 @@ from ..budget import budgeted as _budgeted
 from ..phase import PhaseTracker, phase
 from .auth import HonAuth, NativeAuthError
 from .ciam import CiamAuth
-from .values import AUTH_BACKEND_CIAM, AUTH_BACKEND_SALESFORCE
+from .values import API_URL, AUTH_BACKEND_CIAM, AUTH_BACKEND_SALESFORCE
+from .security import (CommandAuthorizationError, TransportPolicyError,
+                       bounded_response, require_origin, refuse_redirect)
 from .device import HonDevice
 from .headers import build_auth_headers
 
@@ -403,8 +406,13 @@ class HonConnection:
 
     @asynccontextmanager
     async def _intercept(
-        self, method, url: Any, *args: Any, loop: int = 0, **kwargs: Any
+        self, method, url: Any, *args: Any, loop: int = 0,
+        before_send: Callable[[], bool] | None = None, replay: bool = True, **kwargs: Any
     ) -> AsyncIterator[aiohttp.ClientResponse]:
+        require_origin(url, API_URL)
+        if any(key in kwargs for key in ("ssl", "proxy", "server_hostname", "auth")) or any(str(k).lower() == "host" for k in kwargs.get("headers", {})):
+            raise TransportPolicyError("hOn unsafe request options")
+        kwargs["allow_redirects"] = False
         kwargs["headers"] = await self._check_headers(kwargs.get("headers", {}))
         # Generation of the token these headers carry: if a concurrent request (the
         # pre-request path or another 401 retry) refreshes before our recovery runs,
@@ -412,7 +420,17 @@ class HonConnection:
         # consuming refresh (CR#3). Snapshot BEFORE sending so it reflects the token
         # that may get rejected, not one a sibling rotated to meanwhile.
         refresh_gen = self._refresh_gen
-        async with method(url, *args, **kwargs) as response:
+        # Re-check after every async authorization step, before each dispatch.
+        if before_send is not None and before_send() is not True:
+            raise CommandAuthorizationError("WD start authorization no longer valid")
+        async with method(url, *args, **kwargs) as raw_response:
+            refuse_redirect(raw_response)
+            response = bounded_response(raw_response)
+            if response.status in (401, 403) and not replay and not self._is_html_challenge(response):
+                # Prepare credentials for a future explicit action, never resend
+                # this command even if the cloud appears to have rejected it.
+                await self.refresh_after_rejection(refresh_gen)
+                raise CommandAuthorizationError("hOn command rejected; new explicit action required")
             # Replay ONLY on a real rejection (401/403). The old condition also
             # replayed on token_expires_soon/token_is_expired -- but then a *successful*
             # 200 got discarded and re-sent whenever the pre-refresh in _check_headers
@@ -434,12 +452,12 @@ class HonConnection:
             if response.status in (401, 403) and loop == 0:
                 _LOGGER.info("addhOn: rejected (%s), refresh+retry", response.status)
                 await self.refresh_after_rejection(refresh_gen)
-                async with self._intercept(method, url, *args, loop=1, **kwargs) as result:
+                async with self._intercept(method, url, *args, loop=1, before_send=before_send, replay=replay, **kwargs) as result:
                     yield result
             elif response.status in (401, 403) and loop == 1:
                 _LOGGER.warning("addhOn: re-auth after %s", response.status)
                 await self._reauth_after_rejection(refresh_gen)
-                async with self._intercept(method, url, *args, loop=2, **kwargs) as result:
+                async with self._intercept(method, url, *args, loop=2, before_send=before_send, replay=replay, **kwargs) as result:
                     yield result
             elif loop >= 2 and (
                 self.auth.token_is_expired or response.status in (401, 403)
@@ -490,8 +508,11 @@ class HonConnection:
             yield response
 
     @asynccontextmanager
-    async def post(self, *args: Any, **kwargs: Any) -> AsyncIterator[aiohttp.ClientResponse]:
-        async with self._intercept(self.session.post, *args, **kwargs) as response:
+    async def post(self, url: Any, *args: Any, **kwargs: Any) -> AsyncIterator[aiohttp.ClientResponse]:
+        # Only the known read-only appliance-list POST may be replayed.
+        require_origin(url, API_URL)
+        kwargs["replay"] = urlsplit(str(url)).path == "/unified-api/v1/view/appliance-list"
+        async with self._intercept(self.session.post, url, *args, **kwargs) as response:
             yield response
 
     @asynccontextmanager
@@ -506,12 +527,17 @@ class HonConnection:
         adopted, and no trace in the login gate, the generation or the cached re-auth
         error. The caller checks that there are tokens to send.
         """
+        require_origin(url, API_URL)
+        if method not in {"get", "post"} or any(key in kwargs for key in ("ssl", "proxy", "server_hostname", "auth", "headers", "allow_redirects")):
+            raise TransportPolicyError("hOn unsafe diagnostic request options")
+        if method == "post" and urlsplit(str(url)).path != "/unified-api/v1/view/appliance-dashboard":
+            raise TransportPolicyError("hOn diagnostic mutation refused")
         headers = build_auth_headers(self.auth.cognito_token, self.auth.id_token)
         send = getattr(self.session, method)
         async with send(
             url, headers=headers, allow_redirects=False, **kwargs
         ) as response:
-            yield response
+            yield bounded_response(response)
 
     async def submit_mfa_code(self, context: Any, code: str) -> None:
         """Resume a paused 2FA login: verify the OTP on the auth, then adopt the

@@ -1371,14 +1371,14 @@ class PublishReceivedRedactionTest(unittest.TestCase):
     def _client(self, appliance):
         return NativeMqttClient(FakeHon([appliance]), "MID")
 
-    def test_appliancestatus_payload_redacted_at_info(self) -> None:
+    def test_appliancestatus_payload_not_logged(self) -> None:
         # #32: the generic INFO line logs the whole payload; a macAddress echoed in it
         # must be masked.
         topic = "haier/things/MAC/event/appliancestatus/update"
         app = FakeAppliance(topic)
         m = self._client(app)
         mac = "AA:BB:CC:DD:EE:FF"
-        with self.assertLogs(self._LOGGER_NAME, level="INFO") as cm:
+        with self.assertLogs(self._LOGGER_NAME, level="DEBUG") as cm:
             m._on_message(
                 _packet(
                     topic,
@@ -1390,7 +1390,18 @@ class PublishReceivedRedactionTest(unittest.TestCase):
             )
         blob = "\n".join(cm.output)
         self.assertNotIn(mac, blob)
-        self.assertIn("***", blob)
+        self.assertIn("MQTT update accepted", blob)
+
+    def test_oversized_and_deep_messages_are_dropped(self) -> None:
+        from custom_components.addhon.client.transport.security import MAX_MQTT_BYTES
+        topic = "haier/things/MAC/event/appliancestatus/update"
+        m = self._client(FakeAppliance(topic))
+        for raw in (b" " * (MAX_MQTT_BYTES + 1), b"[" * 65 + b"0" + b"]" * 65):
+            packet = types.SimpleNamespace(publish_packet=types.SimpleNamespace(topic=topic, payload=raw))
+            with self.assertLogs(self._LOGGER_NAME, level="DEBUG") as cm:
+                m._on_message(packet)
+            self.assertIn("discarded", "\n".join(cm.output))
+        self.assertEqual(m._hon.notified, 0)
 
     def test_disconnected_nick_name_redacted_at_info(self) -> None:
         # #35: lifecycle logs nick_name at INFO -> must be masked.
@@ -1415,20 +1426,20 @@ class PublishReceivedRedactionTest(unittest.TestCase):
         self.assertNotIn("MySecretNick", blob)
         self.assertIn("Connected ***", blob)
 
-    def test_topic_mac_redacted_at_info(self) -> None:
+    def test_topic_not_logged(self) -> None:
         # #32 (refuter gap): the Haier topic embeds the device MAC
         # (haier/things/<MAC>/...) and is logged at INFO right next to the payload.
         mac = "3c-71-bf-bd-32-2c"
         topic = f"haier/things/{mac}/event/appliancestatus/update"
         app = FakeAppliance(topic)
         m = self._client(app)
-        with self.assertLogs(self._LOGGER_NAME, level="INFO") as cm:
+        with self.assertLogs(self._LOGGER_NAME, level="DEBUG") as cm:
             m._on_message(
                 _packet(topic, {"parameters": [{"parName": "temp", "parValue": "5"}]})
             )
         blob = "\n".join(cm.output)
         self.assertNotIn(mac, blob)
-        self.assertIn("haier/things/***/event/appliancestatus/update", blob)
+        self.assertIn("MQTT update accepted", blob)
 
     def test_non_object_payload_logs_type_only(self) -> None:
         # #35 (refuter gap): a bare scalar JSON payload (e.g. a string that is a MAC)

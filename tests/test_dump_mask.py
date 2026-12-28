@@ -61,7 +61,7 @@ class ApplianceAttributesTest(unittest.TestCase):
                 "kernelVersion": "10.4.3",
                 "lang": {"type": "str", "len": 5},
                 "uiVersion": "01.00.00",
-                "userId": {"type": "str", "len": 18},
+                "userId": "***",
                 "httpEndpoint": {"type": "str", "len": 23},
                 "configSetup": "05",
             },
@@ -334,9 +334,11 @@ class PlainMacTest(unittest.TestCase):
 
     def test_nor_from_what_is_nested_in_them(self) -> None:
         block = self._block(
-            {}, attributes={"activity": {"note": ["aabbccddeeff", 112233445566, 7]}}
+            {}, attributes={"activity": {"note": ["aabbccddeeff", 112233445566, 7], "counter": 3}}
         )
-        self.assertEqual({"note": ["***", "***", 7]}, block["attributes"]["activity"])
+        # Free-form notes can carry an arbitrary secret, even nested; hide the
+        # whole note while retaining non-sensitive sibling measurements.
+        self.assertEqual({"note": "***", "counter": 3}, block["attributes"]["activity"])
 
     def test_nor_from_the_command_history_or_the_statistics(self) -> None:
         block = self._block(
@@ -510,3 +512,4 @@ class CatalogTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

@@ -413,6 +413,9 @@ def safe_context(data, coordinator) -> bool:
             return False
         if getattr(app, "connection", None) is not True or merged.get("available") is not True or attrs.get("available") is not True:
             return False
+        verified = getattr(app, "casa_wd_start_permitted", None)
+        if callable(verified):
+            return verified() is True
         fresh = getattr(app, "context_read_within", None)
         if not callable(fresh) or fresh(CASA_WD_CONTEXT_MAX_AGE) is not True:
             return False

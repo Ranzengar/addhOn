@@ -1135,8 +1135,11 @@ class DiagnosticsTest(unittest.IsolatedAsyncioTestCase):
 
         diagnostics = await async_get_config_entry_diagnostics(hass, entry)
 
-        self.assertEqual("Haier (***@example.com)", diagnostics["entry"]["title"])
-        self.assertNotIn("person", diagnostics["entry"]["title"])
+        self.assertEqual("***", diagnostics["entry"]["title"])
+        self.assertEqual("***", diagnostics["entry"]["data"]["email"])
+        self.assertEqual("***", diagnostics["entry"]["data"]["password"])
+        self.assertNotIn("person", str(diagnostics))
+        self.assertNotIn("example.com", str(diagnostics))
 
 
 class SelectLoggingTest(unittest.IsolatedAsyncioTestCase):
@@ -1279,3 +1282,4 @@ class DebugLoggingGuardTest(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

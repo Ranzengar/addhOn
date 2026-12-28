@@ -32,7 +32,7 @@ import base64
 import binascii
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from urllib.parse import unquote
 
 
@@ -44,9 +44,9 @@ class OAuthTokens:
     not from the redirect.
     """
 
-    access_token: str = ""
-    refresh_token: str = ""
-    id_token: str = ""
+    access_token: str = field(default="", repr=False)
+    refresh_token: str = field(default="", repr=False)
+    id_token: str = field(default="", repr=False)
     complete: bool = False
 
 
@@ -132,10 +132,8 @@ def token_expiry(jwt: str) -> float | None:
     return float(exp) if isinstance(exp, (int, float)) and not isinstance(exp, bool) else None
 
 
-# Where the hOn id_token keeps its Salesforce identity claims. Both names are OURS --
-# read off a live capture of this integration's own token and written down here
-# (apk/analysis/addhon210-healthy-envelope-baseline.md) -- not values chosen by the
-# cloud, so nothing in this lookup can be steered by a response.
+# Fixed names of supported hOn id_token identity claims; a remote response
+# cannot select arbitrary names for this lookup.
 _CUSTOM_ATTRIBUTES = "custom_attributes"
 _PERSON_ACCOUNT_ID = "PersonAccountId"
 _COUNTRY = "Country"
@@ -180,10 +178,8 @@ def token_country(jwt: str) -> str | None:
     return (value.strip() or None) if isinstance(value, str) else None
 
 
-# The cognito token can live far less than the id token: 15 minutes against 8 hours on
-# a live CIAM sign-in (2026-11-27, apk2/analysis/repo-esterni-2026-11-27/E-ciam-login.md
-# section 7). The renewal follows whichever ends first, 60 s ahead of the cognito one
-# (owner's decision of 2026-11-27); the id token keeps its own margin.
+# The token lifetimes may differ. Renew using whichever ends first, with
+# a 60-second margin for the cognito token.
 COGNITO_SKEW_SECONDS = 60
 
 
