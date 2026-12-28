@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 
 DEBUG_KEY_SAMPLE_LIMIT = 80
 
@@ -113,7 +114,38 @@ _IDENTITY_KEYS = frozenset(
 # travelled unmasked into a log this project asks users to paste into public issues.
 # Kept deliberately short -- these three words do not appear in a benign key by accident,
 # and a wider list would start masking the structure the logs exist to show.
-_IDENTITY_KEY_PARTS = ("token", "password", "secret")
+_IDENTITY_KEY_PARTS = ("token", "password", "secret", "authorization", "credential",
+                       "apikey", "api_key", "cookie", "email", "userid", "user_id",
+                       "sessionid", "session_id", "privatekey", "private_key")
+_FREE_TEXT_KEYS = frozenset({"message", "errormessage", "usertext", "username",
+                            "note", "notes", "comment", "address", "phone", "otp",
+                            "csrf", "viewstate", "referer", "firstname", "lastname"})
+_EMAIL_TEXT_RE = re.compile(r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_UUID_TEXT_RE = re.compile(r"(?i)\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b")
+_JWT_TEXT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)?")
+_SECRET_TEXT_RE = re.compile(r"(?i)\b(?:bearer\s+\S+|(?:password|token|secret|authorization|api[_-]?key|csrf)\s*[:=]\s*[^\s&,;]+)")
+_URL_TEXT_RE = re.compile(r"(?i)https?://[^\s<>\"']+")
+_OPAQUE_TEXT_RE = re.compile(r"(?<![A-Za-z0-9])(?=[A-Za-z0-9+/=_-]{32,}(?![A-Za-z0-9+/=_-]))(?=[A-Za-z0-9+/=_-]*[0-9])(?=[A-Za-z0-9+/=_-]*[a-z])(?=[A-Za-z0-9+/=_-]*[A-Z])[A-Za-z0-9+/=_-]{32,}")
+_LOG_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,95}$")
+
+
+def scrub_sensitive_text(text: str) -> str:
+    """Remove recognizable credentials and identifiers from otherwise useful text."""
+    for pattern in (_MAC_RE, _EMAIL_TEXT_RE, _UUID_TEXT_RE, _JWT_TEXT_RE,
+                    _SECRET_TEXT_RE, _URL_TEXT_RE, _OPAQUE_TEXT_RE):
+        text = pattern.sub(_REDACTED, text)
+    return text
+
+
+def _safe_dynamic_key(key) -> bool:
+    # Preserve schema/parameter names, not values used as keys. This is a
+    # conservative heuristic for private diagnostics, NOT a public allowlist.
+    return (isinstance(key, str)
+            and (bool(_LOG_KEY_RE.fullmatch(key.rstrip(" ")))
+                 or bool(re.fullmatch(r"<favourite [1-9][0-9]{0,3}>", key)))
+            and len(key) <= 100
+            and scrub_sensitive_text(key) == key and not _DIGIT_RUN_RE.search(key))
+
 
 # A key NAME is safe to print only when it is a SCHEMA key -- a name the vendor's
 # developers typed -- and not a value the vendor used AS a key. The distinction cannot
@@ -144,7 +176,7 @@ def _is_identity_key(key) -> bool:
     if not isinstance(key, str):
         return False
     lowered = key.lower()
-    return lowered in _IDENTITY_KEYS or any(p in lowered for p in _IDENTITY_KEY_PARTS)
+    return lowered in _IDENTITY_KEYS or lowered in _FREE_TEXT_KEYS or any(p in lowered for p in _IDENTITY_KEY_PARTS)
 
 
 # A float holds every integer only up to 2**53. Past that, distinct integers share one
@@ -210,30 +242,39 @@ def _as_float(text: str) -> float | None:
     return None
 
 
-def redact_identity(obj):
-    """Deep-copy a mapping/list masking identity/credential VALUES to '***'.
+def redact_identity(obj, *, _depth: int = 0):
+    """Shared bounded redactor for private diagnostics and narrow debug summaries.
 
-    Redaction is keyed on the dict KEY name (case-insensitive) against _IDENTITY_KEYS
-    exactly, then against _IDENTITY_KEY_PARTS as a substring -- the second rule exists
-    because an exact set cannot enumerate a vendor's naming, and `cognitoTokenNew` is
-    the counter-example that proved it: `token` was in the set and that key was not. As a second layer, any MAC embedded in a STRING LEAF is masked
-    too (same _MAC_RE as redact_topic) -- so identity that arrives where key-name
-    redaction can't reach it (a bare list element, or a value under a benign key, e.g.
-    a malformed MQTT `parameters` scalar -- CR#4) does not slip through. Non-MAC
-    scalars pass through (a serial has no safe pattern -> documented residual; the
-    callers that can receive a bare scalar log only its type). Pure (no HA import) and
-    non-mutating (returns a copy), so transport modules can redact a raw dict for logs.
+    Unknown opaque scalar values cannot be guaranteed anonymous. Use the
+    closed-schema public summary instead of sharing a detailed dump.
     """
-    if isinstance(obj, dict):
-        return {
-            key: (_REDACTED if _is_identity_key(key) else redact_identity(val))
-            for key, val in obj.items()
-        }
+    if _depth >= 64:
+        return _REDACTED
+    if isinstance(obj, Mapping):
+        result = {}
+        masked = 0
+        for key, val in obj.items():
+            if not _safe_dynamic_key(key):
+                masked += 1
+                safe_key = f"***{masked}"
+                while safe_key in result or safe_key in obj:
+                    masked += 1
+                    safe_key = f"***{masked}"
+                # Identity-bearing key and its associated value are both private.
+                result[safe_key] = _REDACTED
+                continue
+            result[key] = _REDACTED if _is_identity_key(key) else redact_identity(val, _depth=_depth + 1)
+        return result
     if isinstance(obj, (list, tuple)):
-        return [redact_identity(item) for item in obj]
+        return [redact_identity(item, _depth=_depth + 1) for item in obj]
     if isinstance(obj, str):
-        return _MAC_RE.sub(_REDACTED, obj)
-    return obj
+        return scrub_sensitive_text(obj)
+    if obj is None or isinstance(obj, (bool, int, float)):
+        return obj
+    # Unwrap the integration's attribute/parameter wrappers without arbitrary repr.
+    if hasattr(obj, "value"):
+        return redact_identity(obj.value, _depth=_depth + 1)
+    return _REDACTED
 
 
 def safe_key_names(obj) -> list | str:

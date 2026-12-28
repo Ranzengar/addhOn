@@ -989,8 +989,17 @@ class RawFormTest(unittest.TestCase):
         section = block["air_to_water"]["raw_command_catalog"]
         self.assertEqual("available", section["state"])
         self.assertEqual({"code": "***", "id": 16600}, section["catalog"].pop("applianceModel"))
-        self.assertEqual({"type": "str", "len": 11}, section["catalog"].pop("userId"))
-        self.assertEqual(_aw.FIXTURE["commands"], section["catalog"])
+        # Account identity is hidden entirely, including the metadata shape.
+        self.assertEqual("***", section["catalog"].pop("userId"))
+        self.assertNotIn("SECRET-user", json.dumps(block))
+        # The conservative dynamic-key policy also hides punctuation-prefixed
+        # keys, including these two rule identifiers. Preserve every other
+        # known catalogue field verbatim and keep masked entries distinct.
+        expected = copy.deepcopy(_aw.FIXTURE["commands"])
+        remote_visible = expected["startProgram"]["PROGRAMS.AW.AUTO"]["ancillaryParameters"]["programRules"]["fixedValue"]
+        self.assertEqual({"@allowCoolStatus", "§configSetup"}, set(remote_visible["remoteVisible"]))
+        remote_visible["remoteVisible"] = {"***1": "***", "***2": "***"}
+        self.assertEqual(expected, section["catalog"])
         self.assertNotIn(MAC, json.dumps(block))
 
     def test_no_catalog_is_said(self) -> None:
@@ -1054,3 +1063,4 @@ class RawFormTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

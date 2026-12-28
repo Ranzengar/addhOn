@@ -90,10 +90,12 @@ class _Session:
             raise answer
         return _Response(*answer)
 
-    def get(self, url, params=None, headers=None):
+    def get(self, url, params=None, headers=None, allow_redirects=False):
+        assert allow_redirects is False
         return self._answer("GET", url, dict(params or {}))
 
-    def post(self, url, json=None, headers=None):
+    def post(self, url, json=None, headers=None, allow_redirects=False):
+        assert allow_redirects is False
         return self._answer("POST", url, dict(json or {}))
 
 

@@ -42,6 +42,7 @@ from .command_catalog import (
     extract_command_catalog,
 )
 from .connection import HonConnection
+from .security import CommandAuthorizationError
 from .parse import APPLIANCE_LIST_PATH, parse_appliance_list, probe_appliance_list
 from .tokens import token_person_account_id
 from .values import API_URL, CONFIG_MICROSERVICE
@@ -224,10 +225,7 @@ def _command_timestamp() -> str:
 # "other", which for an identity check is the one answer nobody can act on.
 ACCOUNT_TOKENS = ("match", "mismatch", "mixed", "no_appliances", "no_claim", "unknown")
 
-# The account id the cloud stamps on every element of the appliance list. Present on
-# 1/1 entries of the healthy live capture, alongside the DynamoDB `PK`/`SK` markers
-# that make the list a per-identity query rather than a per-account table
-# (apk/analysis/addhon210-healthy-envelope-baseline.md).
+# Account identity field carried by the cloud appliance list.
 _APPLIANCE_ACCOUNT_KEY = "sfPersonAccountId"
 
 
@@ -329,6 +327,28 @@ def account_match(result: Any, person_account_id: str | None) -> str:
         return "mixed"
     except Exception:  # noqa: BLE001 - a census field must never abort a setup
         return "unknown"
+
+
+def _casa_wd_envelope_error(appliance: Any, data: Any) -> bool:
+    """A scoped 200 error envelope must not turn into a plausible payload."""
+    if (
+        appliance.appliance_type != "WD"
+        or getattr(appliance, "model_name", None) != "HWD100BD1499U1NI"
+        or not isinstance(data, dict)
+    ):
+        return False
+    for key in ("resultCode", "errorCode", "errorMessage", "errorDescription", "errorType"):
+        value = data.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        if key in ("resultCode", "errorCode") and type(value) in (str, int, float):
+            try:
+                if float(value) == 0:
+                    continue
+            except (ValueError, OverflowError):
+                pass
+        return True
+    return False
 
 
 class HonApi:
@@ -610,6 +630,8 @@ class HonApi:
         url = f"{API_URL}/commands/v1/context"
         async with self._connection.get(url, params=params) as response:
             data = await response.json(content_type=None)
+        if _casa_wd_envelope_error(appliance, data):
+            return {}
         payload = data.get("payload", {}) if isinstance(data, dict) else {}
         return payload if isinstance(payload, dict) else {}
 
@@ -631,6 +653,8 @@ class HonApi:
         url = f"{API_URL}/commands/{version}/statistics"
         async with self._connection.get(url, params=params) as response:
             data = await response.json(content_type=None)
+        if _casa_wd_envelope_error(appliance, data):
+            return {"errorType": "EnvelopeError"}
         payload = data.get("payload", {}) if isinstance(data, dict) else {}
         return payload if isinstance(payload, dict) else {}
 
@@ -650,6 +674,8 @@ class HonApi:
         params = {"macAddress": appliance.mac_address, "applianceType": appliance.appliance_type}
         async with self._connection.get(url, params=params) as response:
             data = await response.json(content_type=None)
+        if _casa_wd_envelope_error(appliance, data):
+            return {"errorType": "EnvelopeError"}
         payload = data.get("payload", {}) if isinstance(data, dict) else {}
         return payload if isinstance(payload, dict) else {}
 
@@ -736,15 +762,31 @@ class HonApi:
             "applianceOptions": appliance.options,
             "device": self._connection.device.payload(mobile=True),
             "attributes": attributes,
-            "ancillaryParameters": ancillary_parameters,
-            "parameters": parameters,
+            # Detach the engine's canonical dict subclass before crossing the
+            # transport boundary. Its private command back-reference owns the
+            # appliance and its locks, none of which are wire data. Preserve
+            # all mapping entries (including structured ancillary values).
+            "ancillaryParameters": dict(ancillary_parameters),
+            "parameters": dict(parameters),
             "applianceType": appliance.appliance_type,
         }
         if command == "startProgram" and program_name:
             data["programName"] = program_name.upper()
         url = f"{API_URL}/commands/v1/send"
+        guard = None
+        if (
+            appliance.appliance_type == "WD"
+            and getattr(appliance, "model_name", None) == "HWD100BD1499U1NI"
+            and (wire_command or command) == "startProgram"
+        ):
+            permitted = getattr(appliance, "casa_wd_start_permitted", None)
+            if not callable(permitted) or permitted() is not True:
+                _LOGGER.warning("WD start refused: current physical authorization not verified")
+                return False
+            guard = permitted
         try:
-            async with self._connection.post(url, json=data) as response:
+            request_options = {"before_send": guard} if guard is not None else {}
+            async with self._connection.post(url, json=data, **request_options) as response:
                 json_data = await response.json(content_type=None)
                 payload = json_data.get("payload") if isinstance(json_data, dict) else None
                 if isinstance(payload, dict) and payload.get("resultCode") == "0":
@@ -756,6 +798,8 @@ class HonApi:
                 # command + resultCode at ERROR (no identity, always emitted), and the
                 # full REDACTED payload/response at DEBUG (gated) for troubleshooting.
                 result_code = payload.get("resultCode") if isinstance(payload, dict) else None
+                if not isinstance(result_code, (str, int)) or not str(result_code).isdigit() or len(str(result_code)) > 8:
+                    result_code = None
                 cloud_error = _cloud_error(payload)
                 _note_command(appliance, data, "rejected", code=result_code, error=cloud_error)
                 if cloud_error is None:
@@ -773,9 +817,13 @@ class HonApi:
                     )
                 _LOGGER.debug(
                     "hOn send_command failed payload (redacted)=%s response=%s",
-                    _redacted_body(data),
-                    redact_identity(json_data),
+                    structure_only(data),
+                    structure_only(json_data),
                 )
+        except CommandAuthorizationError:
+            _note_command(appliance, data, "rejected", error="authorization_required")
+            _LOGGER.warning("hOn command refused; a new explicit action is required")
+            return False
         except Exception as error:
             _note_command(appliance, data, "raised", error=type(error).__name__)
             # A 5xx never reaches the resultCode branch: the connection raises first
@@ -786,7 +834,7 @@ class HonApi:
             _LOGGER.debug(
                 "hOn send_command raised: command=%s payload (redacted)=%s",
                 command,
-                _redacted_body(data),
+                structure_only(data),
             )
             raise
         return False

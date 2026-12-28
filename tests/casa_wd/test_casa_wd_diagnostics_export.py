@@ -47,7 +47,7 @@ class DiagnosticsExportTests(unittest.TestCase):
         block=next(n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name=="_appliance_block")
         source=ast.get_source_segment(text,block)
         self.assertIn('block["casa_wd_program_capabilities"] = casa_projection',source)
-        self.assertIn('return _mask_favourites(_redact(block), _favourite_placeholders(appliance))',source)
+        self.assertIn('return _mask_favourites(_redact(_mask_favourites(block, placeholders)), placeholders)',source)
         self.assertLess(source.index('block["casa_wd_program_capabilities"]'),source.index('return _mask_favourites'))
 
 if __name__=="__main__":unittest.main()

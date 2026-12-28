@@ -10,6 +10,7 @@ an error that could print the request never leaves with it.
 from __future__ import annotations
 
 import logging
+from urllib.parse import quote, quote_plus
 from typing import Any
 
 import aiohttp
@@ -17,7 +18,8 @@ import aiohttp
 from ...error_codes import DECODE_ERROR
 from .ciam_protocol import check, coded
 from .headers import USER_AGENT
-from .values import CIAM_URL
+from .values import API_URL, CIAM_URL
+from .security import guarded_request
 
 _LOGGER = logging.getLogger(__name__)
 _HEADERS = {"user-agent": USER_AGENT, "Content-Type": "application/json;charset=utf-8"}
@@ -41,9 +43,9 @@ async def exchange(auth: Any, step: str, payload: dict[str, str]) -> dict[str, A
     url = f"{CIAM_URL}/{step}"
     try:
         request = (
-            session.get(url, params=payload, headers=_HEADERS)
+            guarded_request(session, "GET", url, origin=API_URL, params=payload, headers=_HEADERS)
             if step == "authorize"
-            else session.post(url, json=payload, headers=_HEADERS)
+            else guarded_request(session, "POST", url, origin=API_URL, json=payload, headers=_HEADERS)
         )
         async with request as response:
             status = response.status
@@ -53,7 +55,7 @@ async def exchange(auth: Any, step: str, payload: dict[str, str]) -> dict[str, A
                 data = None  # not JSON: judged below, by the status
     except Exception as err:
         # An empty password is in every text: only a real one is looked for.
-        leaks = bool(auth._password) and auth._password in str(err)
+        leaks = bool(auth._password) and any(p in str(err) for p in (auth._password, quote(auth._password, safe=""), quote_plus(auth._password)))
         if getattr(err, "request_info", None) is not None or leaks:
             raise RuntimeError(f"ciam {step}: transport error {type(err).__name__}") from None
         raise

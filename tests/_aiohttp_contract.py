@@ -29,10 +29,12 @@ Exit codes: 0 = all checks passed, 1 = a check failed (details on stdout),
 from __future__ import annotations
 
 import asyncio
+from contextlib import asynccontextmanager
 import json
 import sys
 import types
 from pathlib import Path
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = Path(__file__).resolve().parent
@@ -104,9 +106,56 @@ async def _checks(aiohttp, web, translations, FakeContent) -> list[str]:
     body = _body()
     runner, url = await _serve(web, body)
     try:
+        from custom_components.addhon.client.transport.security import (
+            TransportPolicyError, isolated_public_session,
+        )
+
+        # A local HTTP server is deliberately not a legal production catalog
+        # destination. Keep the actual origin guard and the real stream parser
+        # running; adapt only the network boundary in this isolated test so that
+        # the validated CDN request obtains a ClientResponse from our local server.
+        # No production origin or DNS policy is disabled by this test fixture.
+        catalog_url = translations.CATALOG_ORIGIN + "/catalog.json"
+
+        @asynccontextmanager
+        async def local_catalog_transport(_source_session):
+            async with aiohttp.ClientSession() as session:
+                class LocalTransport:
+                    def get(self, target, **kwargs):
+                        if target != catalog_url or kwargs.get("allow_redirects") is not False:
+                            raise AssertionError("invalid test transport route")
+                        if set(kwargs.get("headers", {})) != {"User-Agent"}:
+                            raise AssertionError("catalog request must stay anonymous")
+                        return session.get(url, **kwargs)
+
+                yield LocalTransport()
+
+        async with aiohttp.ClientSession() as session:
+            try:
+                await translations.async_fetch_catalog(session, url)
+                check("production catalog blocks loopback HTTP", False, "no policy error")
+            except TransportPolicyError:
+                check("production catalog blocks loopback HTTP", True)
+
+        # Use the actual isolation factory as well: inherited credentials, cookies,
+        # and proxy configuration may not travel with a public catalog request.
+        async with aiohttp.ClientSession(
+            headers={"Authorization": "Bearer synthetic"},
+            cookies={"private": "synthetic"}, trust_env=True,
+        ) as shared:
+            async with isolated_public_session(shared) as isolated:
+                check(
+                    "public catalog session isolates credentials and proxy",
+                    isolated is not shared
+                    and "Authorization" not in isolated.headers
+                    and isinstance(isolated.cookie_jar, aiohttp.DummyCookieJar)
+                    and not isolated.trust_env,
+                )
+
         # 1. The check that would have caught the shipped bug.
         async with aiohttp.ClientSession() as session:
-            catalog = await translations.async_fetch_catalog(session, url)
+            with patch.object(translations, "isolated_public_session", local_catalog_transport):
+                catalog = await translations.async_fetch_catalog(session, catalog_url)
         check(
             "multi-megabyte catalog arrives whole",
             catalog == CATALOG,
@@ -119,7 +168,8 @@ async def _checks(aiohttp, web, translations, FakeContent) -> list[str]:
         try:
             async with aiohttp.ClientSession() as session:
                 try:
-                    await translations.async_fetch_catalog(session, url)
+                    with patch.object(translations, "isolated_public_session", local_catalog_transport):
+                        await translations.async_fetch_catalog(session, catalog_url)
                     check("cap enforced against a real stream", False, "no ValueError")
                 except ValueError:
                     check("cap enforced against a real stream", True)
@@ -187,3 +237,4 @@ def run() -> int:
 
 if __name__ == "__main__":
     sys.exit(run())
+

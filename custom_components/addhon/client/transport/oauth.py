@@ -21,7 +21,9 @@ import re
 import uuid
 from dataclasses import dataclass, field
 from typing import Any
-from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit, urlunsplit
+from urllib.parse import parse_qs, quote, unquote, urljoin, urlsplit
+
+from .security import auth_url, require_origin, bounded_json_text, TransportPolicyError
 
 # Server-dictated endpoints/identifiers live in values.py with their provenance
 # (spec: HHT-sec2). Re-exported here as module attributes so callers that did
@@ -34,13 +36,6 @@ from .values import (
     OAUTH_RESPONSE_TYPE,
     OAUTH_SCOPE,
 )
-
-# Schemes aiohttp's TCPConnector will actually connect (allowed_protocol_schema_set):
-# an off-host URL with one of these must be re-pinned, or the login fetch leaves the
-# auth host. Other schemes (hon://, javascript:, data:, file:, ftp:) are refused by
-# aiohttp, so they are left verbatim -- pinning them would WRONGLY turn a refused
-# scheme into a fetchable on-host URL.
-_FETCHABLE_SCHEMES = ("http", "https", "ws", "wss", "tcp")
 
 # Authored from the Lightning login page contract (spec: HHT-sec5): the authorize
 # response bootstraps navigation by emitting the target as either a `url = '...'` or
@@ -107,41 +102,8 @@ def extract_login_url(text: str) -> str | None:
 
 
 def absolutize(href: str) -> str:
-    """Resolve a scraped login href against the auth host.
-
-    The login pages return token / ProgressiveLogin hrefs that may be RELATIVE
-    ('/finaltok', 'apex/x'), already ABSOLUTE ('https://account2.../x'), or a
-    custom-scheme redirect ('hon://...'). The aiohttp ClientSession has no
-    `base_url`, so a relative href must be made absolute before it is fetched
-    (a bare relative URL raises InvalidUrlClientError). This is the single seam
-    that unifies the URL handling of the login flow.
-
-    `urljoin(AUTH_API, href)` is byte-identical to the historical `AUTH_API + href`
-    concat on every href the concat resolved correctly -- including the live
-    relative token path AND the empty/query-only href the progressive regex can
-    yield -- and fixes the relative-vs-absolute mismatch (a relative href that
-    was previously fetched bare, and an absolute href that was previously concat-
-    corrupted).
-
-    Security: the login flow never legitimately leaves the auth host, so the result
-    is PINNED to it. The check is on the RESOLVED host (not the raw text), so it
-    cannot be slipped by a protocol-relative '//host', an injected absolute URL, a
-    whitespace/control-char bypass (' //evil', '/\\t/evil'), a scheme-mismatch empty
-    authority ('http:///evil'), or a non-http but still-fetchable scheme ('ws://evil')
-    -- any off-host result whose scheme aiohttp would connect is re-pinned to AUTH_API
-    with the foreign host demoted to a path segment. Schemes aiohttp refuses (e.g. the
-    'hon://' redirect) are returned verbatim.
-    """
-    resolved = urljoin(AUTH_API, href)
-    parts = urlsplit(resolved)
-    if parts.scheme in _FETCHABLE_SCHEMES and parts.netloc != _AUTH_HOST:
-        # Off-host http(s) result: rebuild on the auth host, demoting the foreign
-        # authority+path to a single path. Rebuild with urlunsplit (fixed scheme+host)
-        # rather than re-joining a "/"+netloc string -- the latter re-promotes an empty
-        # netloc ('http:///evil' -> '//evil' -> https://evil) straight back off-host.
-        demoted = "/" + (parts.netloc + parts.path).lstrip("/")
-        resolved = urlunsplit(("https", _AUTH_HOST, demoted, parts.query, parts.fragment))
-    return resolved
+    """Resolve and validate login navigation; callback URLs are never fetched."""
+    return auth_url(href)
 
 
 def generate_nonce() -> str:
@@ -244,8 +206,8 @@ def _remote_descriptor(page: str, method: str) -> dict[str, Any]:
     instead of raising a hard login failure."""
     match = re.search(r'\{"name":"' + re.escape(method) + r'"[^{}]*\}', page)
     try:
-        data = json.loads(match.group(0)) if match else {}
-    except (json.JSONDecodeError, ValueError):
+        data = bounded_json_text(match.group(0)) if match else {}
+    except (json.JSONDecodeError, ValueError, TransportPolicyError):
         data = {}
     if not isinstance(data, dict):
         data = {}
@@ -316,10 +278,13 @@ def detect_progressive_otp(page: str, page_url: str) -> MfaContext | None:
     action = "/ProgressiveLogin"
     if form_open:
         action = dict(_ATTR_RE.findall(form_open.group(0))).get("action", action)
+    page_url = auth_url(page_url)
     query = parse_qs(urlsplit(page_url).query)
-    # Fall back to the auth host if the page URL is relative (no netloc).
-    netloc = urlsplit(page_url).netloc or urlsplit(AUTH_API).netloc
-    host = f"https://{netloc}"
+    host = AUTH_API
+    # Validate raw action as well as its resolved URL: a malformed absolute link
+    # may otherwise be silently normalized by urljoin.
+    auth_url(html.unescape(action))
+    vf_action = require_origin(urljoin(page_url, html.unescape(action)), AUTH_API)
     return MfaContext(
         challenge_kind="email",
         can_resend=bool(resend["csrf"]),
@@ -328,7 +293,7 @@ def detect_progressive_otp(page: str, page_url: str) -> MfaContext | None:
         vid=vid_match.group(1),
         verify=verify,
         resend=resend,
-        vf_action=urljoin(f"{host}/", action),
+        vf_action=vf_action,
         vf_hidden=hidden,
         finish_marker=finish_marker,
         expid=_brand_from_url(page_url),
@@ -364,8 +329,8 @@ def build_finish_body(context: MfaContext) -> dict[str, str]:
 def parse_remoting_result(text: str) -> dict[str, Any]:
     """First entry of a JS-Remoting JSON response (`[{...}]`), or {} if unparseable."""
     try:
-        parsed = json.loads(text)
-    except (json.JSONDecodeError, ValueError):
+        parsed = bounded_json_text(text)
+    except (json.JSONDecodeError, ValueError, TransportPolicyError):
         return {}
     if isinstance(parsed, list):
         return parsed[0] if parsed and isinstance(parsed[0], dict) else {}

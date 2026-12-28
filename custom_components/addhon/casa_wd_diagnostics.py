@@ -157,6 +157,11 @@ def _nonnegative(value):
     return value if value is not None and value >= 0 else None
 
 
+def _whole_count(value):
+    number = _nonnegative(value)
+    return int(number) if number is not None and number == int(number) else None
+
+
 def _percentage(value):
     value = _number(value)
     return value if value is not None and 0 <= value <= 100 else None
@@ -236,7 +241,14 @@ def observed_attribute(data, key):
 def _statistics(data):
     # hon_client builds this *separate* snapshot from appliance.statistics,
     # refreshed by its existing cadence (up to 10 minutes and at cycle end).
-    return _mapping(_mapping(data).get("statistics")) if supports_model(data) else {}
+    if not supports_model(data):
+        return {}
+    # New engine snapshots carry only detached, validated cloud values. An
+    # empty verified projection is authoritative, not a reason to fall back.
+    # Older coordinators without the key remain explicitly provenance-unknown.
+    if "casa_wd_verified_statistics" in data:
+        return _mapping(data.get("casa_wd_verified_statistics"))
+    return _mapping(data.get("statistics"))
 
 
 def _nested(data, *parts):
@@ -253,7 +265,7 @@ def _programme_rows(statistics):
     for row in payload[:_MAX_PROGRAM_ROWS]:
         row = _mapping(row)
         name = row.get("programName")
-        count = _nonnegative(row.get("count"))
+        count = _whole_count(row.get("count"))
         # Accept only recognized catalogue-name namespaces, never arbitrary labels
         # or full payloads. Keep duplicate rows separate.
         if not isinstance(name, str) or not _PROGRAM_NAME.fullmatch(name) or count is None:
@@ -398,6 +410,13 @@ def _connection_state(value):
     return None
 
 
+def _statistic_connection(data):
+    if "casa_wd_appliance_online" in data:
+        value = data["casa_wd_appliance_online"]
+        return value if type(value) is bool else None
+    return _connection_state(_mapping(data.get("attributes")).get("available"))
+
+
 def _statistic_receipt(data, field):
     """Describe a field's cloud response receipt, never HA's poll time.
 
@@ -463,11 +482,11 @@ class HonCasaWdStatisticSensor(_HonCasaWdDiagnostic):
 
     def _statistic_value(self, statistics):
         if self.field == "programsCounter":
-            return _nonnegative(statistics.get(self.field))
+            return _whole_count(statistics.get(self.field))
         if self.field in _TEMP_KEYS:
             return _percentage(_nested(statistics, "temperatureUsage", "tempUsageStatistics", self.field))
         if self.field in _MAINTENANCE_KEYS:
-            return self._raw_maintenance(statistics)["count"]
+            return _nonnegative(self._raw_maintenance(statistics)["count"])
         if self.field == "lastCheckup":
             return _timestamp(statistics.get(self.field))
         if self.field == "mostUsedPrograms":
@@ -488,7 +507,7 @@ class HonCasaWdStatisticSensor(_HonCasaWdDiagnostic):
         extra = {
             "source": casa_wd_text("diagnostic.source.statistics", "hOn statistics (integration cache)"),
             "field": self.field,
-            "appliance_online": _connection_state(_mapping(self._appliance_data.get("attributes")).get("available")),
+            "appliance_online": _statistic_connection(self._appliance_data),
             **_statistic_receipt(self._appliance_data, self.field),
         }
         if self.field in _MAINTENANCE_KEYS:

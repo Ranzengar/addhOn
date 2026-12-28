@@ -233,7 +233,15 @@ class TagFormatProseTest(unittest.TestCase):
         and is what drifted; the workflows source the policy, so they can interpolate
         the constant instead."""
         workflows = _workflows()
-        self.assertGreaterEqual(len(workflows), 4)
+        # Casa's candidate has exactly one read-only workflow. This is a
+        # deliberately stricter inventory assertion: privileged upstream
+        # release/issue workflows must not silently return to this branch.
+        self.assertEqual(["casa-wd-ci.yml"], [path.name for path in workflows])
+        workflow = workflows[0].read_text(encoding="utf-8")
+        self.assertIn("permissions:\n  contents: read", workflow)
+        self.assertNotRegex(workflow, r"(?m)^\s+(?:contents|pull-requests|issues): write\s*$")
+        self.assertNotIn("pull_request_target:", workflow)
+        self.assertNotIn("RELEASE_BOT_TOKEN", workflow)
         offenders = []
         for path in workflows:
             for number, line in enumerate(
@@ -328,3 +336,4 @@ fi
 
 if __name__ == "__main__":
     unittest.main()
+

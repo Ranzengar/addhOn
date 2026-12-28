@@ -9,6 +9,7 @@ import concurrent.futures
 import logging
 import threading
 import time
+from collections.abc import Mapping
 from typing import Any
 
 from .client import budget
@@ -246,6 +247,16 @@ def _get_attributes(appliance) -> dict:
         except Exception as err:
             _LOGGER.error("Error reading settings: %s", err)
 
+    if _get_type(appliance) == "WD" and _get_model(appliance) == "HWD100BD1499U1NI":
+        connectivity = getattr(appliance, "casa_wd_connectivity", None)
+        if callable(connectivity):
+            attributes["available"] = connectivity()
+            params = raw.get("parameters", {}) if isinstance(raw, Mapping) else {}
+            for key in (
+                "remoteCtrValid", "machMode", "doorStatus", "doorLockStatus", "lockStatus",
+                "currentElectricityUsed", "totalElectricityUsed", "currentWaterUsed", "totalWaterUsed",
+            ):
+                attributes[key] = params.get(key) if isinstance(params, Mapping) else None
     return attributes
 
 
@@ -1416,11 +1427,33 @@ class HonClient:
         }
         if entry["type"] == "WD" and entry["model"] == "HWD100BD1499U1NI":
             try:
-                receipt_reader = getattr(appliance, "casa_wd_statistics_receipts", None)
-                if callable(receipt_reader):
-                    entry["casa_wd_statistics_receipts"] = receipt_reader(
-                        entry["statistics"], source_statistics
-                    )
+                snapshot_reader = getattr(appliance, "casa_wd_statistics_snapshot", None)
+                if callable(snapshot_reader):
+                    # An explicit empty projection means verification failed; never
+                    # fall back to unverified native v1 error payloads.
+                    entry["casa_wd_verified_statistics"] = {}
+                    entry["casa_wd_statistics_receipts"] = {}
+                    # The merged attributes also contain statistics and settings.
+                    # Connectivity is the engine's flag, not a colliding key.
+                    entry["casa_wd_appliance_online"] = None
+                    raw_attributes = getattr(appliance, "attributes", None)
+                    if isinstance(raw_attributes, Mapping):
+                        online = raw_attributes.get("available")
+                        if type(online) is bool:
+                            entry["casa_wd_appliance_online"] = online
+                    connectivity = getattr(appliance, "casa_wd_connectivity", None)
+                    if callable(connectivity):
+                        entry["casa_wd_appliance_online"] = connectivity()
+                        entry["attributes"]["available"] = entry["casa_wd_appliance_online"]
+                    values, receipts = snapshot_reader(entry["statistics"], source_statistics)
+                    entry["casa_wd_verified_statistics"] = values
+                    entry["casa_wd_statistics_receipts"] = receipts
+                else:
+                    receipt_reader = getattr(appliance, "casa_wd_statistics_receipts", None)
+                    if callable(receipt_reader):
+                        entry["casa_wd_statistics_receipts"] = receipt_reader(
+                            entry["statistics"], source_statistics
+                        )
             except Exception:  # noqa: BLE001 - optional metadata must not cost a snapshot
                 pass
         return entry

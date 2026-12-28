@@ -103,7 +103,7 @@ class GuardAcceptsTest(unittest.TestCase):
         # The trailer itself is legitimate; only assistant credit is not.
         self.assertEqual(
             0,
-            _check("fix: x\n\nCo-authored-by: telard-pixel <telard@gmail.com>\n").returncode,
+            _check("fix: x\n\nCo-authored-by: Example Contributor <contributor@example.invalid>\n").returncode,
         )
 
     def test_the_github_actions_bot(self) -> None:
@@ -148,7 +148,7 @@ class GuardWiringTest(unittest.TestCase):
         self.assertIn("no-assistant-trailer.sh", HOOK.read_text(encoding="utf-8"))
 
     def test_ci_runs_the_shared_matcher(self) -> None:
-        workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        workflow = (REPO / ".github" / "workflows" / "casa-wd-ci.yml").read_text(encoding="utf-8")
         self.assertIn("no-assistant-trailer.sh", workflow)
         # Full history, or `base..head` has no ends to walk.
         self.assertIn("fetch-depth: 0", workflow)
@@ -156,7 +156,7 @@ class GuardWiringTest(unittest.TestCase):
     def test_ci_passes_the_shas_through_env_not_interpolation(self) -> None:
         # Workflow-injection hygiene: a `${{ }}` expansion inside `run:` is
         # substituted into the shell source before it executes.
-        workflow = (REPO / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        workflow = (REPO / ".github" / "workflows" / "casa-wd-ci.yml").read_text(encoding="utf-8")
         self.assertIn('git log --format=\'%B\' "$BASE..$HEAD"', workflow)
 
 
@@ -187,3 +187,4 @@ class GuardAgainstHistoryTest(unittest.TestCase):
 
 if __name__ == "__main__":
     sys.exit(0 if unittest.main(exit=False).result.wasSuccessful() else 1)
+

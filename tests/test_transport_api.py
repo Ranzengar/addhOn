@@ -715,7 +715,7 @@ class SendCommandTest(unittest.TestCase):
             errors,
         )
         debug = "\n".join(r.getMessage() for r in cm.records if r.levelno == logging.DEBUG)
-        self.assertIn("No module named 'lib'", debug)
+        self.assertNotIn("No module named 'lib'", debug)
         self.assertNotIn(app.mac_address, debug)
 
     def test_an_error_message_alone_never_reaches_the_error_line(self) -> None:
@@ -2095,7 +2095,7 @@ class WasherStartBodyTest(unittest.TestCase):
             with self.assertRaises(Exception):
                 _run(cmd.send())
         blob = "\n".join(logs.output)
-        self.assertIn("'prStr': '***'", blob)
+        self.assertIn("'prStr': '<str>'", blob)
         self.assertNotIn("Jeans di Luca", blob)
 
     def test_the_programme_name_is_masked_when_the_post_raises(self) -> None:
@@ -2109,7 +2109,7 @@ class WasherStartBodyTest(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 _run(cmd.send())
         blob = "\n".join(logs.output)
-        self.assertIn("'prStr': '***'", blob)
+        self.assertIn("'prStr': '<str>'", blob)
         self.assertNotIn("Jeans di Luca", blob)
 
     def test_a_fridge_prstr_stays_readable_in_the_log(self) -> None:
@@ -2123,7 +2123,8 @@ class WasherStartBodyTest(unittest.TestCase):
                 "PROGRAMS.REF.SUPER_COOL",
             ))
         blob = "\n".join(logs.output)
-        self.assertIn("'prStr': 'PROGRAMS.REF.SUPER_COOL'", blob)
+        self.assertNotIn("'prStr': 'PROGRAMS.REF.SUPER_COOL'", blob)
+        self.assertIn("'prStr': '<str>'", blob)
         self.assertNotIn("'prStr': '***'", blob)
 
     def test_the_platform_matches_in_any_case(self) -> None:

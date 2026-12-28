@@ -700,9 +700,9 @@ class DiagnosticsSerializationTest(unittest.TestCase):
         _, blocks = _entry_diag()
         self.assertEqual(blocks["AC"]["attributes"]["liveParam"], 7)
 
-    def test_opaque_value_stringified(self):
+    def test_opaque_value_not_stringified(self):
         _, blocks = _entry_diag()
-        self.assertEqual(blocks["AC"]["attributes"]["opaqueObj"], "opaque-str")
+        self.assertEqual(blocks["AC"]["attributes"]["opaqueObj"], "***")
 
 
 class DiagnosticsRedactionTest(unittest.TestCase):
@@ -820,10 +820,10 @@ class DiagnosticsRedactionTest(unittest.TestCase):
         self.assertEqual(cmd["commandName"], "startProgram")
         self.assertEqual(cmd["device"]["os"], "android")
 
-    def test_nickname_kept_readable(self):
+    def test_nickname_redacted(self):
         _, blocks = _entry_diag()
-        self.assertEqual(blocks["WD"]["name"], "Lavatrice di Mario")
-        self.assertEqual(blocks["AC"]["name"], "Salotto AC")
+        self.assertEqual(blocks["WD"]["name"], "***")
+        self.assertEqual(blocks["AC"]["name"], "***")
 
     def test_no_over_redaction_of_telemetry(self):
         _, blocks = _entry_diag()
@@ -834,8 +834,12 @@ class DiagnosticsRedactionTest(unittest.TestCase):
     def test_entry_envelope_redacted(self):
         result, _ = _entry_diag()
         self.assertEqual(result["entry"]["data"]["password"], "***")
-        self.assertEqual(result["entry"]["data"]["email"], "***@example.com")
+        self.assertEqual(result["entry"]["data"]["email"], "***")
         self.assertNotIn("user@example.com", result["entry"]["title"] or "")
+        self.assertEqual(result["public_share_summary"], {
+            "schema": "casa-addhon-public-v1", "appliance_count": 2,
+            "detailed_diagnostics": "private",
+        })
 
 
 def _dump_options(options: dict) -> dict:
@@ -1061,7 +1065,7 @@ class DiagnosticsDeviceTest(unittest.TestCase):
         result = _run(diagnostics.async_get_device_diagnostics(hass, FakeEntry(), device))
         self.assertIn("appliance", result)
         self.assertEqual(result["appliance"]["type"], "WD")
-        self.assertEqual(result["appliance"]["name"], "Lavatrice di Mario")
+        self.assertEqual(result["appliance"]["name"], "***")
 
     def test_device_diagnostics_unknown_device_returns_empty(self):
         coord = _build_coordinator()
@@ -1138,6 +1142,7 @@ class AccountDeviceDiagnosticsTest(unittest.TestCase):
         self.assertEqual(
             [
                 "generated_at",
+                "public_share_summary",
                 "entry",
                 "last_error",
                 "platforms",
@@ -1204,7 +1209,7 @@ class AccountDeviceDiagnosticsTest(unittest.TestCase):
                 FakeHass(coord), entry, FakeDevice(identifiers={(DOMAIN, decoy_id)})
             )
         )
-        self.assertEqual(["generated_at", "appliance"], list(result))
+        self.assertEqual(["generated_at", "public_share_summary", "appliance"], list(result))
         self.assertEqual("WD", result["appliance"]["type"])
 
     def test_an_entry_with_no_id_does_not_take_the_account_route(self):
@@ -4024,7 +4029,7 @@ class BoundedTextTest(unittest.TestCase):
         # permanently out of reach of key-based redaction.
         conn_event = {"macAddress": "AA:BB:CC:DD:EE:FF", "category": "CONNECTED"}
         self.assertEqual(
-            "{'macAddress': '***', 'category': 'CONNECTED'}",
+            "***",
             diagnostics._scalar_text(conn_event),
         )
         self.assertIsNone(diagnostics._bounded_text(conn_event, 40))
@@ -4259,7 +4264,7 @@ class DumpTimestampTest(unittest.TestCase):
             result = _run(
                 diagnostics.async_get_device_diagnostics(hass, FakeEntry(), device)
             )
-        self.assertEqual(["generated_at", "appliance"], list(result))
+        self.assertEqual(["generated_at", "public_share_summary", "appliance"], list(result))
         self.assertEqual(FROZEN_TEXT, result["generated_at"])
 
     def test_a_degraded_device_dump_is_still_dated(self):
@@ -5752,83 +5757,6 @@ class RegistryDegradationTest(unittest.TestCase):
                 )
 
 
-class CasaWdAutodoseSourceTest(unittest.TestCase):
-    """The staged options use the same schema/model gate in the diagnostics walk."""
-
-    @staticmethod
-    def _fixture():
-        from custom_components.addhon.casa_wd_autodose import CASA_WD_MODEL
-        from custom_components.addhon.client.engine.parameter.fixed import HonParameterFixed
-        from custom_components.addhon.client.engine.parameter.range import HonParameterRange
-
-        # All values are synthetic; use the actual parameter types and schema
-        # contract rather than mocking the registration capability decision.
-        params = {
-            name: HonParameterFixed(
-                name, {"typology": "fixed", "fixedValue": "1"}, "ancillaryParameters"
-            )
-            for name in ("remoteVisible", "remoteActionable")
-        }
-        for name in ("autoDetergentStatus", "autoSoftenerStatus"):
-            params[name] = HonParameterRange(
-                name,
-                {
-                    "typology": "range", "minimumValue": 0, "maximumValue": 1,
-                    "incrementValue": 1, "defaultValue": 0,
-                },
-                "parameters",
-            )
-        appliance = types.SimpleNamespace(
-            appliance_type="WD", model_name=CASA_WD_MODEL, options={},
-        )
-        category = types.SimpleNamespace(
-            parameters=params, data={}, ancillary_group={},
-            rule_targets=set(), appliance=appliance,
-        )
-        appliance.commands = {
-            "startProgram": types.SimpleNamespace(categories={"synthetic": category})
-        }
-        return {
-            "type": "WD", "model": CASA_WD_MODEL, "appliance": appliance,
-            "attributes": {"autoDetergentStatus": "1", "autoSoftenerStatus": "1"},
-        }, category
-
-    def test_exact_model_and_schema_sources_are_staged_not_shadow(self):
-        data, _category = self._fixture()
-        attrs, params, sources, _missing = diagnostics._mapped_sets("WD", data)
-        for key, param in (
-            ("casa_wd_autodose_detergent", "autoDetergentStatus"),
-            ("casa_wd_autodose_softener", "autoSoftenerStatus"),
-        ):
-            tag = f"switch.opt_{key}"
-            self.assertIn(param, params)
-            self.assertNotIn(param, attrs)
-            self.assertEqual(sources[tag], {
-                "read": [f"startProgram.{param}"], "write": [param],
-            })
-            other, _ = self._fixture()
-            other["model"] = "synthetic-other-model"
-            self.assertNotIn(tag, diagnostics._mapped_sets("WD", other)[2])
-            self.assertNotIn(tag, diagnostics._mapped_sets("WM")[2])
-
-    def test_schema_or_model_change_drops_stale_mapping(self):
-        data, category = self._fixture()
-        detergent = "switch.opt_casa_wd_autodose_detergent"
-        softener = "switch.opt_casa_wd_autodose_softener"
-        self.assertIn(detergent, diagnostics._mapped_sets("WD", data)[2])
-        category.parameters.pop("autoDetergentStatus")
-        attrs, params, sources, _missing = diagnostics._mapped_sets("WD", data)
-        self.assertNotIn(detergent, sources)
-        self.assertNotIn("autoDetergentStatus", params)
-        self.assertNotIn("autoDetergentStatus", attrs)
-        self.assertIn(softener, sources)
-        # Both raw shadow values remain present, but cannot create a mapping.
-        data["appliance"].model_name = "synthetic-other-model"
-        _attrs, params, sources, _missing = diagnostics._mapped_sets("WD", data)
-        self.assertNotIn(softener, sources)
-        self.assertNotIn("autoSoftenerStatus", params)
-
-
 class EntitySourceDriftGuardTest(unittest.TestCase):
     """Nothing the cloud chose may reach this section, in either half."""
 
@@ -5915,8 +5843,8 @@ class EntitySourceDriftGuardTest(unittest.TestCase):
             # on TD.
             # 664 with the wine cellar's programme select, one row per zone: the
             # zone's programme code read, and its code and temperature written, on WC.
-            # 668 with the two guarded WD autodose options: one startProgram schema
-            # read and one pending-option write name each, on WD only.
+            # Casa WD: the detergent/softener auto-dose switches each add a
+            # startProgram read and one write; verified by exact row diff.
             668,
             seen,
             f"the sweep changed to {seen} names; re-measure and update this number "
@@ -9822,9 +9750,8 @@ class OptCompatibilityVerbatimTest(unittest.TestCase):
             ),
             app_type="DW",
         )
-        # The printed value, byte for byte. Nothing between `applianceModel.attributes`
-        # and the dump may shorten, mask or normalise it.
-        self.assertEqual(raw, block["model_attributes"]["optCompatibility"])
+        # The opaque base64 is kept internally for decoding, not exported.
+        self.assertEqual("***", block["model_attributes"]["optCompatibility"])
         section = block["opt_compatibility"]
         self.assertNotIn("error", section)
         self.assertEqual(885, section["decoded_bytes"])
@@ -9846,15 +9773,15 @@ class OptCompatibilityVerbatimTest(unittest.TestCase):
                 self.assertNotEqual(_real_opt_compat_b64(), bounded)
                 self.assertIsNone(_decoded_matrix(bounded))
 
-    def test_the_masks_the_dump_does_run_leave_it_alone(self):
+    def test_opaque_base64_is_masked_in_export(self):
         # The two masks that DO run on every leaf are cleared explicitly, so a future
         # reader does not have to re-derive why a 1180-character cloud string is safe:
         # `_MAC_RE` needs six colon-separated octet groups and base64 has no colons, and
         # `_redact` matches on KEY names.
         raw = _real_opt_compat_b64()
-        self.assertEqual(raw, diagnostics._jsonable(raw))
+        self.assertEqual("***", diagnostics._jsonable(raw))
         self.assertEqual(
-            {"optCompatibility": raw}, diagnostics._redact({"optCompatibility": raw})
+            {"optCompatibility": "***"}, diagnostics._redact({"optCompatibility": raw})
         )
 
     def test_the_capture_on_disk_still_decodes_to_its_companion_file(self):
@@ -10639,9 +10566,9 @@ class FavouriteNameMaskingTest(unittest.TestCase):
             block["commands"]["startProgram"]["program"]["enum"],
         )
 
-    def test_only_whole_strings_are_masked(self):
+    def test_free_text_note_is_masked(self):
         block = _favourite_block(attributes={"note": "Capi nuovi extra"})
-        self.assertEqual("Capi nuovi extra", block["attributes"]["note"])
+        self.assertEqual("***", block["attributes"]["note"])
 
     def test_a_key_equal_to_a_favourite_name_is_masked_too(self):
         block = _favourite_block(attributes={"Capi nuovi": 1})

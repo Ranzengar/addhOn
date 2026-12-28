@@ -5,8 +5,7 @@
 
 hOn attribute: a state value (`HonAttribute`) read from the device shadow
 (`shadow.parameters.<name> = {parNewVal, lastUpdate}`) or from an MQTT push.
-Behavior is pinned by the golden test (tests/test_engine_attributes.py) against
-the real fridge data (tests/fixtures/ref_10136/attributes.json).
+Behavior is pinned by the golden tests in tests/test_engine_attributes.py.
 
 The lock uses `datetime.now(timezone.utc)` (timezone-aware) rather than
 `datetime.utcnow()` (naive, deprecated since Python 3.12). The lock timestamp is
@@ -20,6 +19,9 @@ Reuses our own `str_to_float` (client/helpers).
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from math import isfinite
+from threading import RLock
+from time import monotonic
 from typing import Final, Optional
 
 from ..helpers import str_to_float
@@ -28,7 +30,16 @@ from ..helpers import str_to_float
 class HonAttribute:
     _LOCK_TIMEOUT: Final = 10
 
-    def __init__(self, data: dict[str, str] | str) -> None:
+    def __init__(
+        self, data: dict[str, str] | str, *, casa_wd: bool = False,
+        preserve_fraction: bool = False, source: str | None = None,
+    ) -> None:
+        # Opt-in only for the audited WD. Existing callers and command parameter
+        # conversion keep upstream behavior.
+        self._casa_wd_lock = RLock() if casa_wd else None
+        self._casa_wd_precise = preserve_fraction and casa_wd
+        self._casa_wd_mqtt_at = None
+        self._casa_wd_observation = None
         self._value: str = ""
         self._last_update: Optional[datetime] = None
         self._lock_timestamp: Optional[datetime] = None
@@ -39,7 +50,7 @@ class HonAttribute:
         self._received_value: Optional[str] = None
         self._received_at: Optional[datetime] = None
         self._received_via: Optional[str] = None
-        self.update(data)
+        self.update(data, source=source)
 
     @property
     def value(self) -> float | str:
@@ -51,14 +62,28 @@ class HonAttribute:
         """
         if self._value is None:
             return ""
+        if self._casa_wd_precise and type(self._value) is float:
+            return self._value if isfinite(self._value) else ""
         try:
-            return str_to_float(self._value)
+            value = str_to_float(self._value)
+            if self._casa_wd_precise and type(value) is float and not isfinite(value):
+                return ""
+            return value
         except ValueError:
             return self._value
+        except (TypeError, OverflowError):
+            if not self._casa_wd_precise:
+                raise
+            return ""
 
     @value.setter
     def value(self, value: str) -> None:
-        self._value = value
+        if self._casa_wd_lock is None:
+            self._value = value
+        else:
+            with self._casa_wd_lock:
+                self._value = value
+                self._casa_wd_observation = None
 
     @property
     def last_update(self) -> Optional[datetime]:
@@ -85,7 +110,66 @@ class HonAttribute:
         lock_until = self._lock_timestamp + timedelta(seconds=self._LOCK_TIMEOUT)
         return lock_until >= datetime.now(timezone.utc)
 
-    def update(self, data: dict[str, str] | str, shield: bool = False) -> bool:
+    def update(
+        self, data: dict[str, str] | str, shield: bool = False, *,
+        source: str | None = None, rest_asked: float | None = None,
+    ) -> bool:
+        if self._casa_wd_lock is None:
+            return self._update_native(data, shield)
+        # Compare and apply atomically relative to the MQTT callback. The separate
+        # confirmation clock must also move for an unchanged accepted MQTT value.
+        with self._casa_wd_lock:
+            if (
+                source == "rest" and rest_asked is not None
+                and self._casa_wd_mqtt_at is not None
+                and self._casa_wd_mqtt_at >= rest_asked
+            ):
+                return False
+            if isinstance(data, dict):
+                # Even a malformed MQTT observation prevents an older in-flight
+                # REST row from restoring an authorization that we cannot verify.
+                if (source is None or source == "mqtt") and not shield:
+                    self._casa_wd_mqtt_at = monotonic()
+                if "parNewVal" not in data:
+                    self._casa_wd_observation = None
+                    return False
+                raw = data["parNewVal"]
+                if raw is not None and type(raw) not in (str, int, float):
+                    self._casa_wd_observation = None
+                    return False
+                if type(raw) is float and not isfinite(raw):
+                    self._casa_wd_observation = None
+                    return False
+            elif not isinstance(data, str):
+                return False
+            previous_receipt = self._received_at
+            applied = self._update_native(data, shield)
+            if applied and not shield and isinstance(data, dict):
+                via = source or "mqtt"
+                if self._received_at is not previous_receipt:
+                    self._received_via = via
+                at = monotonic()
+                if via == "mqtt":
+                    self._casa_wd_mqtt_at = at
+                if via in ("rest", "mqtt"):
+                    self._casa_wd_observation = (self._value, at, via)
+            return applied
+
+    def casa_wd_verified_value(self, max_age: float):
+        """Raw current cloud-confirmed scalar, never a local/shielded value."""
+        if self._casa_wd_lock is None:
+            return None
+        with self._casa_wd_lock:
+            obs = self._casa_wd_observation
+            if not obs or self.lock:
+                return None
+            raw, at, _ = obs
+            age = monotonic() - at
+            if 0 <= age <= max_age and type(raw) is type(self._value) and raw == self._value:
+                return raw
+            return None
+
+    def _update_native(self, data: dict[str, str] | str, shield: bool = False) -> bool:
         if self.lock and not shield:
             return False
         if shield:

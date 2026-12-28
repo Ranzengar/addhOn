@@ -2,14 +2,14 @@
   "domain": "addhon",
   "name": "Haier hOn - addhOn",
   "codeowners": [
-    "@tis24dev"
+    "@Ranzengar"
   ],
   "config_flow": true,
   "documentation": "https://github.com/Ranzengar/addhOn/blob/casa-wd/docs/wd-native-extension.md",
   "iot_class": "cloud_polling",
   "issue_tracker": "https://github.com/Ranzengar/addhOn/issues",
   "requirements": [
-    "awsiotsdk>=1.21.0"
+    "awsiotsdk>=1.28.2"
   ],
-  "version": "5.32.0.2"
+  "version": "5.32.0.6"
 }

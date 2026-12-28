@@ -19,6 +19,7 @@ from typing import Any
 
 from ...error_codes import AUTH_GET_TOKEN, AUTH_REFRESH, INVALID_CREDENTIALS
 from .auth import MFACodeInvalid, MFAServiceError, NativeAuthError
+from .security import bounded_json_text, TransportPolicyError
 
 # PKCE as the app builds it (module 10249, @3363087-3363160): a 128-character verifier
 # of ASCII letters and digits, and the base64url SHA-256 of it without padding.
@@ -84,8 +85,8 @@ def tokens_of(data: Any) -> dict[str, Any]:
     tokens = data.get("tokens") if isinstance(data, dict) else None
     if isinstance(tokens, str):
         try:
-            tokens = json.loads(tokens)
-        except ValueError:
+            tokens = bounded_json_text(tokens)
+        except (ValueError, TransportPolicyError):
             return {}
     return tokens if isinstance(tokens, dict) else {}
 

@@ -138,7 +138,7 @@ class RetryableStepsTest(unittest.TestCase):
         session = FakeSession(
             [
                 FakeResp(
-                    text="...oauth/done#access_token=AAA&refresh_token=r&id_token=CCC&"
+                    text="hon://mobilesdk/detect/oauth/done#access_token=AAA&refresh_token=r&id_token=CCC&"
                 ),
                 FakeResp(json={"cognitoUser": {"Token": "COG123"}}),
             ]
@@ -392,3 +392,4 @@ class StepOrderUnderBlipTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

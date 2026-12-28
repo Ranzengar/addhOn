@@ -143,7 +143,7 @@ class ConnectionTest(unittest.TestCase):
         conn = _conn(auth, session)
 
         async def run():
-            async with conn.get("https://x/api") as resp:
+            async with conn.get("https://api-iot.he.services/api") as resp:
                 return resp.status
 
         status = asyncio.run(run())
@@ -161,7 +161,7 @@ class ConnectionTest(unittest.TestCase):
         conn = _conn(auth, session)
 
         async def run():
-            async with conn.post("https://x/api") as resp:
+            async with conn.post("https://api-iot.he.services/unified-api/v1/view/appliance-list") as resp:
                 return resp.status
 
         status = asyncio.run(run())
@@ -179,7 +179,7 @@ class ConnectionTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.get("https://x/api") as resp:
+            async with conn.get("https://api-iot.he.services/api") as resp:
                 return resp.status
 
         asyncio.run(run())
@@ -194,7 +194,7 @@ class ConnectionTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.get("https://x/api"):
+            async with conn.get("https://api-iot.he.services/api"):
                 pass
 
         asyncio.run(run())
@@ -214,7 +214,7 @@ class ConnectionTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.get("https://x/api"):
+            async with conn.get("https://api-iot.he.services/api"):
                 pass
 
         asyncio.run(run())
@@ -229,7 +229,7 @@ class ConnectionTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.post("https://x/api") as resp:
+            async with conn.post("https://api-iot.he.services/unified-api/v1/view/appliance-list") as resp:
                 return resp.status
 
         status = asyncio.run(run())
@@ -247,7 +247,7 @@ class ConnectionTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.get("https://x/api"):
+            async with conn.get("https://api-iot.he.services/api"):
                 pass
 
         asyncio.run(run())
@@ -269,7 +269,7 @@ class ConnectionTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def one():
-            async with conn.get("https://x/api") as resp:
+            async with conn.get("https://api-iot.he.services/api") as resp:
                 return resp.status
 
         async def run():
@@ -415,7 +415,7 @@ class ConnectionTest(unittest.TestCase):
         conn = _conn(auth, session)
 
         async def run():
-            async with conn.get("https://x/api") as resp:
+            async with conn.get("https://api-iot.he.services/api") as resp:
                 return resp.status
 
         status = asyncio.run(run())
@@ -441,7 +441,7 @@ class ConnectionTest(unittest.TestCase):
         conn.create = _noop_create
 
         async def run():
-            async with conn.get("https://x/api") as resp:
+            async with conn.get("https://api-iot.he.services/api") as resp:
                 return resp.status
 
         status = asyncio.run(run())
@@ -464,7 +464,7 @@ class ConnectionTest(unittest.TestCase):
         conn.create = _noop_create
 
         async def run():
-            async with conn.get("https://x/api"):
+            async with conn.get("https://api-iot.he.services/api"):
                 pass
 
         with self.assertRaises(NativeAuthError):
@@ -486,7 +486,7 @@ class ConnectionTest(unittest.TestCase):
         conn.create = _noop_create
 
         async def run():
-            async with conn.get("https://x/api"):
+            async with conn.get("https://api-iot.he.services/api"):
                 pass
 
         with self.assertRaises(NativeAuthError):
@@ -517,7 +517,7 @@ class RetryRefreshSingleFlightTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def one():
-            async with conn.get("https://x/api") as resp:
+            async with conn.get("https://api-iot.he.services/api") as resp:
                 return resp.status
 
         async def run():
@@ -593,7 +593,7 @@ class RetryRefreshSingleFlightTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def one():
-            async with conn.get("https://x/api") as resp:
+            async with conn.get("https://api-iot.he.services/api") as resp:
                 return resp.status
 
         async def run():
@@ -614,7 +614,7 @@ class RetryRefreshSingleFlightTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.post("https://x/api") as resp:
+            async with conn.post("https://api-iot.he.services/unified-api/v1/view/appliance-list") as resp:
                 return resp.status
 
         status = asyncio.run(run())
@@ -641,7 +641,7 @@ class RetryRefreshSingleFlightTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.get("https://x/api") as resp:
+            async with conn.get("https://api-iot.he.services/api") as resp:
                 return resp.status
 
         # wait_for turns a deadlock into a TimeoutError instead of hanging the suite.
@@ -753,7 +753,7 @@ class InterceptCloudErrorRoutingTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.get("https://x/api"):
+            async with conn.get("https://api-iot.he.services/api"):
                 pass
 
         with self.assertRaises(NativeAuthError) as ctx:
@@ -783,7 +783,7 @@ class InterceptCloudErrorRoutingTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.get("https://x/api"):
+            async with conn.get("https://api-iot.he.services/api"):
                 pass
 
         with self.assertRaises(NativeAuthError) as ctx:
@@ -809,7 +809,7 @@ class InterceptCloudErrorRoutingTest(unittest.TestCase):
         conn.create = _fake_create
 
         async def run():
-            async with conn.get("https://x/api") as resp:
+            async with conn.get("https://api-iot.he.services/api") as resp:
                 return resp.status
 
         status = asyncio.run(run())
@@ -826,7 +826,7 @@ class InterceptCloudErrorRoutingTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.get("https://x/api"):
+            async with conn.get("https://api-iot.he.services/api"):
                 pass
 
         with self.assertRaises(RuntimeError) as ctx:
@@ -842,7 +842,7 @@ class InterceptCloudErrorRoutingTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.get("https://x/api"):
+            async with conn.get("https://api-iot.he.services/api"):
                 pass
 
         with self.assertRaises(RuntimeError) as ctx:
@@ -868,7 +868,7 @@ class InterceptCloudErrorRoutingTest(unittest.TestCase):
         conn._refresh_token = "RT"
 
         async def run():
-            async with conn.post("https://x/api") as resp:
+            async with conn.post("https://api-iot.he.services/unified-api/v1/view/appliance-list") as resp:
                 return resp.status
 
         status = asyncio.run(run())
@@ -1105,7 +1105,7 @@ class CognitoTokenNewTest(unittest.TestCase):
         async def run():
             bodies = []
             for _ in range(n):
-                async with conn.get("https://x/api") as resp:
+                async with conn.get("https://api-iot.he.services/api") as resp:
                     bodies.append(await resp.json())
             return bodies
 

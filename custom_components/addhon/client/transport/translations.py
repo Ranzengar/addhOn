@@ -9,9 +9,7 @@ client that only reads `commands/v1/retrieve` can never show more than the raw s
 (`hqd_autoclean`, `iot_wash_bed_linen`). The hOn app resolves those keys against a
 translation catalog it downloads separately; this module reproduces exactly that.
 
-THE CHAIN (derived from the hOn 2.27.9 APK, then confirmed on the wire 2026-08-02 --
-`apk/probe_translations_live.py` carries the decompiler offsets and the full response
-matrix):
+THE CHAIN (documented hOn catalog flow):
 
   1. GET `<API_URL>/config/app-config?languageCode=..&beta=..&appVersion=..&os=android`
      with `x-api-key: <CONFIG_API_KEY>`. NO session token: the app calls this with
@@ -43,6 +41,8 @@ import json
 import logging
 from typing import Any
 
+from .security import (CATALOG_ORIGIN,
+                       guarded_request, isolated_public_session, require_origin, json_depth_guard)
 from .values import (
     API_URL,
     APP_VERSION,
@@ -102,6 +102,7 @@ def _slice_programs(text: str) -> dict[str, Any]:
     `raw_decode` (rather than hand-rolled brace matching) applies the real JSON grammar,
     so braces and quotes inside string values cannot desynchronise the walk.
     """
+    json_depth_guard(text)
     decoder = json.JSONDecoder()
     index = _skip_whitespace(text, 0)
     if index >= len(text) or text[index] != "{":
@@ -166,9 +167,12 @@ async def async_app_config(session: Any, language: str) -> dict[str, Any]:
     # accepts no other. Nothing about this request is authenticated -- see the note on
     # the constant in values.py.
     headers = {"Content-Type": CONTENT_TYPE, "x-api-key": CONFIG_API_KEY}
-    async with session.get(_APP_CONFIG_URL, params=params, headers=headers) as response:
-        response.raise_for_status()
-        return await response.json(content_type=None)
+    async with isolated_public_session(session) as isolated:
+        async with guarded_request(isolated, "GET", _APP_CONFIG_URL, origin=API_URL,
+                                   params=params, headers=headers, limit=1024 * 1024) as response:
+            if not 200 <= response.status < 300:
+                raise RuntimeError(f"hOn app-config HTTP status {response.status}")
+            return await response.json(content_type=None)
 
 
 def _language_node(app_config: Any) -> dict[str, Any] | None:
@@ -190,7 +194,9 @@ def catalog_url(app_config: dict[str, Any]) -> str | None:
     """URL of the translation catalog, or None."""
     language = _language_node(app_config)
     json_path = language.get("jsonPath") if language else None
-    return str(json_path) if json_path else None
+    if not isinstance(json_path, str) or not json_path:
+        return None
+    return require_origin(json_path, CATALOG_ORIGIN)
 
 
 def catalog_version(app_config: dict[str, Any]) -> str | None:
@@ -212,8 +218,12 @@ async def async_fetch_catalog(session: Any, url: str) -> dict[str, dict[str, str
     The User-Agent is required (Cloudflare 1010 without it) and the api-key must NOT be
     sent -- the CDN is a plain asset host, not the API gateway.
     """
-    async with session.get(url, headers={"User-Agent": USER_AGENT}) as response:
-        response.raise_for_status()
+    require_origin(url, CATALOG_ORIGIN)
+    async with isolated_public_session(session) as isolated, guarded_request(
+        isolated, "GET", url, origin=CATALOG_ORIGIN, follow_get=True, headers={"User-Agent": USER_AGENT}
+    ) as response:
+        if not 200 <= response.status < 300:
+            raise RuntimeError(f"hOn catalog HTTP status {response.status}")
         # Accumulate to EOF in chunks. NOT `response.content.read(cap + 1)`: aiohttp's
         # StreamReader.read(n) returns *at most* n bytes and returns as soon as the
         # buffer holds anything, so on this ~7.6 MB body it hands back a single ~98 KB

@@ -148,7 +148,7 @@ def _happy_responses():
         # _get_token: page with href (no ProgressiveLogin)
         FakeResp(text="href = '/finaltok'"),
         # _get_token: final token page
-        FakeResp(text="#access_token=AAA&refresh_token=r%2Fb&id_token=CCC&"),
+        FakeResp(text="href='hon://mobilesdk/detect/oauth/done#access_token=AAA&refresh_token=r%2Fb&id_token=CCC'"),
         # _api_auth
         FakeResp(json={"cognitoUser": {"Token": "COG123"}}),
     ]
@@ -291,15 +291,8 @@ class NativeAuthFlowTest(unittest.TestCase):
         self.assertNotIn(canary, output)
 
     def test_get_token_whole_page_strips_wrapping_markup(self) -> None:
-        # REACHABLE-PATH regression for the token-parser char-class fix. _get_token
-        # parses the ENTIRE final token page -- parse_token_fragment(await resp.text())
-        # -- not a pre-extracted fragment, and extract_login_url does NOT run ahead of
-        # it. Real pages wrap the redirect in a single-quoted href / JS location (see
-        # oauth._LOGIN_URL_RE = "url|href='...'"), so the LAST token sits directly
-        # against the closing `'` + markup. The parsed id_token must come out CLEAN
-        # ("CCC"), never "CCC')</script>...", which would be forwarded as a malformed
-        # id-token header to _api_auth. Fails on the old `[^&\s]*` class; passes on
-        # `[^&\s"'<>]*`.
+        # A final token page can wrap its callback in a JavaScript location
+        # replacement. The last callback field stops before the closing markup.
         responses = _happy_responses()
         responses[6] = FakeResp(
             text=(
@@ -316,18 +309,58 @@ class NativeAuthFlowTest(unittest.TestCase):
         self.assertEqual(auth.refresh_token, "r/b")  # only refresh url-decoded
         self.assertEqual(auth.cognito_token, "COG123")
 
+    def test_get_token_only_accepts_a_registered_callback(self) -> None:
+        decoy = "var x='&access_token=STALE&refresh_token=OLD&id_token=OLD&';"
+        for page in (
+            decoy,
+            decoy + "href='hon://other.invalid/detect/oauth/done#access_token=AAA&refresh_token=RB&id_token=CCC'",
+            "href='hon://mobilesdk/detect/oauth/done#access_token=AAA&refresh_token=RB&id_token=CCC&id_token=OLD'",
+            "#access_token=AAA&refresh_token=RB&id_token=CCC",
+        ):
+            with self.subTest(page=page):
+                responses = _happy_responses()[:6] + [FakeResp(text=page)]
+                auth = self._auth(responses)
+                with self.assertRaises(NativeAuthError):
+                    asyncio.run(auth.authenticate())
+                self.assertFalse(auth.id_token)
+                self.assertFalse(auth.access_token)
+
+    def test_get_token_ignores_stray_token_before_callback(self) -> None:
+        responses = _happy_responses()
+        responses[6] = FakeResp(text=(
+            "var x='&access_token=STALE&refresh_token=OLD&id_token=OLD&';"
+            " window.location.replace('hon://mobilesdk/detect/oauth/done#access_token=AAA&refresh_token=RB&id_token=CCC')"
+        ))
+        auth = self._auth(responses)
+        asyncio.run(auth.authenticate())
+        self.assertEqual("AAA", auth.access_token)
+        self.assertEqual("CCC", auth.id_token)
+
     def test_no_auth_needed(self) -> None:
         # The authorize page is already the redirect with the tokens: the login steps
         # are skipped, but _api_auth STILL runs so cognito_token is minted (connection.py
         # needs it for every API call).
         auth = self._auth([
-            FakeResp(text="...oauth/done#access_token=AAA&refresh_token=BBB&id_token=CCC&..."),
+            FakeResp(text="href='hon://mobilesdk/detect/oauth/done#access_token=AAA&refresh_token=BBB&id_token=CCC'"),
             FakeResp(json={"cognitoUser": {"Token": "COG123"}}),  # _api_auth
         ])
         asyncio.run(auth.authenticate())
         self.assertEqual(auth.id_token, "CCC")
         self.assertEqual(auth.access_token, "AAA")
         self.assertEqual(auth.cognito_token, "COG123")
+
+    def test_no_auth_needed_never_accepts_arbitrary_marker(self) -> None:
+        for page in (
+            "...oauth/done#access_token=AAA&refresh_token=BBB&id_token=CCC&...",
+            "window.location.replace('hon://other.invalid/detect/oauth/done#access_token=AAA&refresh_token=BBB&id_token=CCC')",
+            "href='hon://mobilesdk/detect/oauth/done#access_token=AAA&refresh_token=BBB&id_token='",
+        ):
+            with self.subTest(page=page):
+                auth = self._auth([FakeResp(text=page)])
+                with self.assertRaises(NativeAuthError):
+                    asyncio.run(auth.authenticate())
+                self.assertFalse(auth.id_token)
+                self.assertFalse(auth.access_token)
 
     def test_login_page_without_fwuid_raises(self) -> None:
         auth = self._auth([
@@ -542,3 +575,4 @@ class RefreshTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

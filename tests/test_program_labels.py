@@ -95,10 +95,13 @@ def _coordinator_with_catalog(data: dict, catalog=CATALOG) -> FakeCoordinator:
 
 
 class FakeResponse:
-    def __init__(self, *, payload=None, body: bytes | None = None, chunk: int = 64 * 1024) -> None:
+    def __init__(self, *, payload=None, body: bytes | None = None, chunk: int = 64 * 1024,
+                 status: int = 200, headers: dict | None = None) -> None:
         self._payload = payload
         self._body = body or b""
         self.content = FakeContent(self._body, chunk)
+        self.status = status
+        self.headers = headers or {}
 
     async def __aenter__(self):
         return self
@@ -123,8 +126,13 @@ class FakeSession:
         self._responses = responses
         self.calls: list[dict] = []
 
-    def get(self, url, params=None, headers=None):
-        self.calls.append({"url": url, "params": params, "headers": headers or {}})
+    def get(self, url, params=None, headers=None, *, allow_redirects=True):
+        self.calls.append({"url": url, "params": params, "headers": headers or {},
+                           "allow_redirects": allow_redirects})
+        # A transport double must not silently model automatic redirects. The
+        # production guard is responsible for validating every redirect hop.
+        if allow_redirects:
+            raise AssertionError("automatic redirects must be disabled")
         for prefix, response in self._responses.items():
             if url.startswith(prefix):
                 return response
@@ -275,6 +283,7 @@ class LoadProgramLabelsTest(unittest.IsolatedAsyncioTestCase):
             translations.CONFIG_API_KEY, config_call["headers"]["x-api-key"]
         )
         self.assertNotIn("Authorization", config_call["headers"])
+        self.assertIs(config_call["allow_redirects"], False)
 
     async def test_catalog_download_sends_a_user_agent_and_no_api_key(self) -> None:
         # The CDN is behind Cloudflare: no User-Agent -> 403 "error code: 1010". It is
@@ -284,6 +293,43 @@ class LoadProgramLabelsTest(unittest.IsolatedAsyncioTestCase):
         catalog_call = session.calls[1]
         self.assertTrue(catalog_call["headers"].get("User-Agent"))
         self.assertNotIn("x-api-key", catalog_call["headers"])
+        self.assertNotIn("Authorization", catalog_call["headers"])
+        self.assertIs(catalog_call["allow_redirects"], False)
+
+    async def test_config_redirect_is_refused_before_following(self) -> None:
+        from custom_components.addhon.client.transport.security import TransportPolicyError
+
+        config_url = "https://api-iot.he.services/config/app-config"
+        session = FakeSession({
+            config_url: FakeResponse(status=302, headers={"Location": "/config/other"})
+        })
+        with self.assertRaises(TransportPolicyError):
+            await translations.async_app_config(session, "en")
+        self.assertEqual(1, len(session.calls))
+
+    async def test_catalog_same_origin_redirect_keeps_only_anonymous_headers(self) -> None:
+        first = "https://assets.he-cdn.services/catalog-a.json"
+        second = "https://assets.he-cdn.services/catalog-b.json"
+        session = FakeSession({
+            first: FakeResponse(status=302, headers={"Location": "/catalog-b.json"}),
+            second: FakeResponse(body=json.dumps({"PROGRAMS": CATALOG}).encode()),
+        })
+        self.assertEqual(CATALOG, await translations.async_fetch_catalog(session, first))
+        self.assertEqual([first, second], [c["url"] for c in session.calls])
+        for call in session.calls:
+            self.assertEqual({"User-Agent"}, set(call["headers"]))
+            self.assertIs(call["allow_redirects"], False)
+
+    async def test_catalog_external_redirect_is_refused_before_following(self) -> None:
+        from custom_components.addhon.client.transport.security import TransportPolicyError
+
+        first = "https://assets.he-cdn.services/catalog-a.json"
+        session = FakeSession({
+            first: FakeResponse(status=302, headers={"Location": "https://other.invalid/catalog"})
+        })
+        with self.assertRaises(TransportPolicyError):
+            await translations.async_fetch_catalog(session, first)
+        self.assertEqual(1, len(session.calls))
 
     async def test_missing_json_path_raises(self) -> None:
         session = FakeSession(
@@ -343,7 +389,7 @@ class RealAiohttpContractTest(unittest.TestCase):
         if result.returncode == 77:
             self.skipTest(
                 "aiohttp is not installed; Home Assistant supplies it and CI installs "
-                "it explicitly (.github/workflows/ci.yml)"
+                "it explicitly in the CI workflow"
             )
         self.assertEqual(
             0,
@@ -856,3 +902,4 @@ class DiscoveryLogPrivacyTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+

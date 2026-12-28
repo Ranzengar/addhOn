@@ -122,7 +122,7 @@ from .const import (
     PROGRAM_OPTION_SOURCES,
     PROGRAM_PARAM_NAMES,
 )
-from .debug_utils import _MAC_RE, redact_id
+from .debug_utils import _MAC_RE, redact_id, redact_identity, scrub_sensitive_text
 from .dump_mask import HIDDEN, attribute_block, clear, without_mac
 from .dump_mask import catalog as shown_catalog
 from .hon_commands import SETTINGS_COMMANDS, param_range, param_values
@@ -719,23 +719,11 @@ def _is_meta_attr(name: str) -> bool:
 
 
 def _redact_title(title: str | None) -> str | None:
-    if not title:
-        return None
-    if "@" not in title:
-        return title
-    prefix, domain_and_suffix = title.rsplit("@", 1)
-    open_paren = prefix.rfind("(")
-    safe_prefix = prefix[: open_paren + 1] if open_paren >= 0 else ""
-    return f"{safe_prefix}***@{domain_and_suffix}"
+    return _REDACTED if title else None
 
 
 def _redact_email(email: str | None) -> str | None:
-    if not email:
-        return None
-    if "@" in email:
-        _, domain = email.split("@", 1)
-        return f"***@{domain}"
-    return _REDACTED
+    return _REDACTED if email else None
 
 
 def _jsonable(value):
@@ -744,38 +732,23 @@ def _jsonable(value):
     The merged attributes dict carries wrapper objects (HonAttribute from the device
     shadow, HonParameter from ``appliance.settings``), not primitives; HA's JSON
     encoder raises ``TypeError`` on them. Unwrap a ``.value`` if present (one level),
-    else stringify, so the dump never carries an unserializable object.
+    else mask the opaque object rather than exposing its arbitrary repr.
     """
     if value is None or isinstance(value, (bool, int, float)):
         return value
     if isinstance(value, str):
-        return _MAC_RE.sub(_REDACTED, value)
+        return scrub_sensitive_text(value)
     if hasattr(value, "value"):
         inner = value.value
         if inner is None or isinstance(inner, (bool, int, float)):
             return inner
-        return _MAC_RE.sub(_REDACTED, str(inner))
-    return _MAC_RE.sub(_REDACTED, str(value))
+        return scrub_sensitive_text(inner) if isinstance(inner, str) else _REDACTED
+    return _REDACTED
 
 
 def _redact(value):
-    """Recursively replace the value of any identity/credential key with ``***``.
-
-    Redaction is keyed on the dict KEY name (exact, case-insensitive); leaf telemetry
-    values, enum lists and numeric ranges pass through (coerced to JSON primitives).
-    """
-    if isinstance(value, Mapping):
-        return {
-            key: (
-                _REDACTED
-                if isinstance(key, str) and key.lower() in _TO_REDACT
-                else _redact(val)
-            )
-            for key, val in value.items()
-        }
-    if isinstance(value, (list, tuple)):
-        return [_redact(item) for item in value]
-    return _jsonable(value)
+    """Use one recursive credential policy for logs and private diagnostics."""
+    return redact_identity(value)
 
 
 def _without_macs(value, name=""):
@@ -4930,7 +4903,7 @@ def _appliance_block(
         "Diagnostics debug: appliance id=%s name=%s type=%s attrs=%d model_attrs=%d "
         "commands=%d unmapped_attrs=%d unmapped_params=%d",
         redact_id(appliance_id),
-        data.get("name"),
+        _REDACTED,
         app_type,
         len(attributes),
         len(model_attributes),
@@ -4941,7 +4914,7 @@ def _appliance_block(
 
     block = {
         "id": _REDACTED,
-        "name": data.get("name"),  # kept readable on purpose (correlation aid)
+        "name": _REDACTED,  # appliance nickname is user-supplied
         "type": app_type,
         "model": data.get("model"),
         "serial": _REDACTED,
@@ -5105,7 +5078,10 @@ def _appliance_block(
     # Favourites LAST, over the finished and already redacted block: their names are
     # free text the user typed, and they surface in more places than any one section
     # can see (see `_mask_favourites`).
-    return _mask_favourites(_redact(block), _favourite_placeholders(appliance))
+    # Mask known favourite keys before the generic redactor consumes opaque keys.
+    # Run again afterwards so a surviving favourite-shaped value cannot escape.
+    placeholders = _favourite_placeholders(appliance)
+    return _mask_favourites(_redact(_mask_favourites(block, placeholders)), placeholders)
 
 
 # The bound on the ONE cloud-controlled string this section prints. The vocabulary
@@ -6741,6 +6717,15 @@ async def _unconnected_appliances(hass: HomeAssistant, entry: ConfigEntry) -> di
         return {"state": "unreadable", "entries": [], "cellar_probe": None}
 
 
+def _public_share_summary(appliance_count: int) -> dict:
+    """Closed-schema public extract; no appliance IDs, values, names or timestamps."""
+    return {
+        "schema": "casa-addhon-public-v1",
+        "appliance_count": max(0, min(appliance_count, 1000)),
+        "detailed_diagnostics": "private",
+    }
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: ConfigEntry
 ) -> dict:
@@ -6752,7 +6737,7 @@ async def async_get_config_entry_diagnostics(
     coordinator = _coordinator(hass, entry)
     _LOGGER.debug(
         "Diagnostics debug: diagnostics requested entry=%s title=%s coordinator_present=%s",
-        entry.entry_id,
+        _REDACTED,
         _redact_title(getattr(entry, "title", None)),
         coordinator is not None,
     )
@@ -6798,6 +6783,7 @@ async def async_get_config_entry_diagnostics(
         # its own output against `_ISO_RE` and a 40 character bound, so the
         # only thing that can appear here is an instant.
         "generated_at": _stamp_text(now),
+        "public_share_summary": _public_share_summary(len(appliances)),
         "entry": {
             "title": _redact_title(entry.title),
             "data": {
@@ -6939,6 +6925,7 @@ async def async_get_device_diagnostics(
     )
     return {
         "generated_at": _stamp_text(now),
+        "public_share_summary": _public_share_summary(1),
         "appliance": _appliance_block(
             appliance_id,
             data,
